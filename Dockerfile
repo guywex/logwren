@@ -1,4 +1,4 @@
-FROM node:24-trixie-slim AS dashboard
+FROM node:26-trixie-slim AS dashboard
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
