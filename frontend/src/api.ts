@@ -154,10 +154,14 @@ export interface Polled<T> {
   stale: boolean;
 }
 
+/** Longer than the server works on any request. */
+const TIMEOUT_MS = 40_000;
+const RETRY_MS = 10_000;
+
 /**
- * Loads an address now and then every intervalMs, or only once if that is 0.
- * It keeps the previous data while it loads another address, and does nothing
- * while the page is hidden.
+ * Loads an address now and then every intervalMs, or only until it succeeds if
+ * that is 0. It keeps the previous data while it loads another address, and does
+ * nothing while the page is hidden.
  */
 export function usePoll<T>(address: string, intervalMs: number): Polled<T> {
   const [state, setState] = useState<{ address: string; data?: T; error?: string }>({ address });
@@ -166,27 +170,33 @@ export function usePoll<T>(address: string, intervalMs: number): Polled<T> {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let loading = false;
+    let nextMs = intervalMs;
 
     async function load() {
       loading = true;
+      nextMs = intervalMs;
       clearTimeout(timer);
       try {
-        const data = await getJSON<T>(address, abort.signal);
+        const data = await getJSON<T>(address, AbortSignal.any([abort.signal, AbortSignal.timeout(TIMEOUT_MS)]));
         if (!abort.signal.aborted) setState({ address, data });
       } catch (err) {
         if (abort.signal.aborted) return;
-        const error = err instanceof TypeError ? "the server cannot be reached" : (err as Error).message;
-        setState((old) => ({ address, data: old.data, error }));
+        let error = (err as Error).message;
+        if (err instanceof TypeError) error = "the server cannot be reached";
+        if ((err as Error).name === "TimeoutError") error = "the server does not answer";
+        // Do not pass off the data of another address as the data of this one.
+        setState((old) => ({ address, data: old.address === address ? old.data : undefined, error }));
+        nextMs = intervalMs || RETRY_MS;
       }
       loading = false;
-      if (intervalMs > 0 && !document.hidden && !abort.signal.aborted) {
-        timer = setTimeout(() => void load(), intervalMs);
+      if (nextMs > 0 && !document.hidden && !abort.signal.aborted) {
+        timer = setTimeout(() => void load(), nextMs);
       }
     }
 
     function onVisibilityChange() {
       clearTimeout(timer);
-      if (!document.hidden && !loading && intervalMs > 0) void load();
+      if (!document.hidden && !loading && nextMs > 0) void load();
     }
 
     void load();

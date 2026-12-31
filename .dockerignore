@@ -1,4 +1,5 @@
 *
+!LICENSE
 !backend/go.mod
 !backend/go.sum
 !backend/cmd

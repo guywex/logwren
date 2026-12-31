@@ -10,6 +10,8 @@ export default defineConfig({
     emptyOutDir: true,
     // The content security policy does not allow data: URLs.
     assetsInlineLimit: 0,
+    // The licenses of the bundled packages ask for a copy.
+    license: { fileName: "licenses.md" },
   },
   server: { proxy: { "/v1": "http://localhost:8080" } },
   test: { environment: "jsdom" },

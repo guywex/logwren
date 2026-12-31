@@ -87,4 +87,9 @@ func TestSecrets(t *testing.T) {
 	if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "kkkk") {
 		t.Errorf("the error repeats a secret: %v", err)
 	}
+	same := strings.Repeat("s", 20)
+	_, err = Load(env(map[string]string{"LOGWREN_PASSWORD": same, "LOGWREN_INGEST_KEY": same}))
+	if err == nil || !strings.Contains(err.Error(), "must differ") || strings.Contains(err.Error(), same) {
+		t.Errorf("the same password and key: %v", err)
+	}
 }

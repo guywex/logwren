@@ -21,6 +21,7 @@ const maxRetentionDays = 3650
 
 type Config struct {
 	Addr            string
+	ProxyAddr       string // for a reverse proxy only, empty for none
 	DataDir         string
 	MaxStorageBytes int64
 	Retention       time.Duration
@@ -51,6 +52,7 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		// Without HTTPS, only this computer should connect.
 		Addr:            l.str("LOGWREN_ADDR", "127.0.0.1:8080"),
+		ProxyAddr:       l.str("LOGWREN_PROXY_ADDR", ""),
 		DataDir:         l.str("LOGWREN_DATA_DIR", "./data"),
 		MaxStorageBytes: int64(l.integer("LOGWREN_MAX_STORAGE_MB", 1024, MinStorageMB, math.MaxInt32)) << 20,
 		Retention:       time.Duration(l.integer("LOGWREN_RETENTION_DAYS", 7, 1, maxRetentionDays)) * 24 * time.Hour,
@@ -63,6 +65,9 @@ func Load(getenv func(string) string) (Config, error) {
 			IngestKey: l.secret("LOGWREN_INGEST_KEY", 20),
 		},
 		TrustProxy: l.boolean("LOGWREN_TRUST_PROXY"),
+	}
+	if c := cfg.Credentials; c.Password != "" && c.Password == c.IngestKey {
+		l.errs = append(l.errs, errors.New("LOGWREN_PASSWORD and LOGWREN_INGEST_KEY must differ, or every application could read all data"))
 	}
 	return cfg, errors.Join(l.errs...)
 }

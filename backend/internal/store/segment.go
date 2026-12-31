@@ -38,6 +38,11 @@ const (
 	// default of 256 KB would waste most of the space.
 	blockSize = 16 << 10
 
+	// reattachInterval and reattachTimeout are how often and how long to try to
+	// open a segment again that broke.
+	reattachInterval = 5 * time.Second
+	reattachTimeout  = 10 * time.Minute
+
 	segmentExt = ".duckdb"
 	damagedExt = ".damaged" // added to segments that cannot be opened
 )
@@ -57,6 +62,12 @@ type StorageUsage struct {
 type segment struct {
 	id      int
 	created time.Time
+}
+
+// detachedSegment broke and is not open again yet.
+type detachedSegment struct {
+	segment
+	broke, tried time.Time
 }
 
 // catalog is the name under which the segment is attached.
@@ -176,59 +187,93 @@ func (s *Store) rotateIfNeeded(ctx context.Context) error {
 // does that if a checkpoint fails, for example for lack of memory. There is no
 // error type for it.
 func isDetached(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "has been invalidated") || isCommitted(err))
+	return err != nil && (strings.Contains(err.Error(), "has been invalidated") || isDurable(err))
 }
 
-// isCommitted reports whether err came after the data was safely stored.
-func isCommitted(err error) bool {
+// isDurable reports whether err came after a transaction was safely stored. It
+// does not have to be a transaction of the caller: it can be one that created a
+// segment, for example.
+func isDurable(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "COMMIT succeeded and is durable")
 }
 
 // replaceActive starts a new segment after the active one broke because of
-// cause, and opens the old one again for reading. Without this, everything
-// would fail until a restart, or even after it.
+// cause, and tries to open the old one again for reading. Without this,
+// everything would fail until a restart, or even after it.
 func (s *Store) replaceActive(ctx context.Context, cause error) error {
 	broken := s.active()
 	slog.Error("a segment failed, continuing with a new one", "segment", broken.id, "error", cause)
-	others := slices.Clone(s.segments[:len(s.segments)-1])
-	s.segments = slices.Clone(others)
+	s.segments = slices.Clone(s.segments[:len(s.segments)-1])
 	if err := s.addSegment(ctx, broken.id+1); err != nil {
 		return errors.Join(errUnrepaired, err)
 	}
 	if _, err := s.db.ExecContext(ctx, "DETACH "+broken.catalog()); err != nil {
 		return errors.Join(errUnrepaired, err)
 	}
-	fresh := s.active()
-	err := s.attach(ctx, broken)
-	if err == nil {
-		s.segments = append(slices.Clone(others), broken, fresh)
-		if err = s.updateViews(ctx); err == nil {
-			return nil
+	s.detached = append(s.detached, &detachedSegment{segment: broken, broke: time.Now()})
+	return s.reattach(ctx)
+}
+
+// reattach opens segments again that broke. While a query still reads from one,
+// or if memory is short, that fails for a while. DuckDB has no reliable way to
+// tell this from damage, so a segment is only given up after some time.
+func (s *Store) reattach(ctx context.Context) error {
+	for _, d := range slices.Clone(s.detached) {
+		if time.Since(d.tried) < reattachInterval {
+			continue
 		}
-		s.segments = append(slices.Clone(others), fresh)
-		_, derr := s.db.ExecContext(ctx, "DETACH "+broken.catalog())
-		if uerr := errors.Join(derr, s.updateViews(ctx)); uerr != nil {
-			return errors.Join(errUnrepaired, err, uerr)
+		err := s.reattachOne(ctx, d.segment)
+		if err == nil {
+			slog.Info("a failed segment is open again", "segment", d.id)
+		} else if ctx.Err() != nil || time.Since(d.broke) < reattachTimeout {
+			slog.Warn("a failed segment cannot be opened again yet, its data is missing from queries", "segment", d.id, "error", err)
+			d.tried = time.Now()
+			continue
+		} else {
+			// Keep the files, but out of the way: the server could not start with them.
+			slog.Error("a failed segment cannot be opened again, its data is missing from queries", "segment", d.id, "error", err)
+			path := s.segmentPath(d.segment)
+			err := errors.Join(ignoreMissing(os.Rename(path+".wal", path+".wal"+damagedExt)), os.Rename(path, path+damagedExt))
+			if err != nil {
+				return errors.Join(errUnrepaired, err)
+			}
 		}
-	}
-	// Keep the files, but out of the way: the server could not start with them.
-	slog.Error("the failed segment cannot be opened, its data is missing from queries", "segment", broken.id, "error", err)
-	path := s.segmentPath(broken)
-	err = errors.Join(ignoreMissing(os.Rename(path+".wal", path+".wal"+damagedExt)), os.Rename(path, path+damagedExt))
-	if err != nil {
-		return errors.Join(errUnrepaired, err)
+		s.detached = slices.DeleteFunc(s.detached, func(other *detachedSegment) bool { return other == d })
 	}
 	return nil
 }
 
-// removeDamaged deletes what replaceActive could not open, and reports whether
-// there was anything.
-func (s *Store) removeDamaged() (bool, error) {
+func (s *Store) reattachOne(ctx context.Context, g segment) error {
+	if err := s.attach(ctx, g); err != nil {
+		return err
+	}
+	before := s.segments
+	s.segments = append(slices.Clone(before), g)
+	slices.SortFunc(s.segments, func(a, b segment) int { return a.id - b.id })
+	err := s.updateViews(ctx)
+	if err == nil {
+		return nil
+	}
+	s.segments = before // the views did not change
+	if _, derr := s.db.ExecContext(context.WithoutCancel(ctx), "DETACH "+g.catalog()); derr != nil {
+		return errors.Join(err, derr)
+	}
+	return err
+}
+
+// removeDamaged deletes what reattach could not open and was last changed before
+// the given time. It reports whether there was anything.
+func (s *Store) removeDamaged(before time.Time) (removed bool, err error) {
 	paths, err := filepath.Glob(filepath.Join(s.segmentDir(), "*"+damagedExt))
 	for _, path := range paths {
-		err = errors.Join(err, os.Remove(path))
+		info, serr := os.Stat(path)
+		if serr == nil && !info.ModTime().Before(before) {
+			continue
+		}
+		removed = true
+		err = errors.Join(err, serr, os.Remove(path))
 	}
-	return len(paths) > 0, err
+	return removed, err
 }
 
 // dropOldest deletes the oldest segment and returns how much space that freed.
@@ -279,7 +324,7 @@ func (s *Store) updateViews(ctx context.Context) error {
 	}
 	defer conn.Close()
 	if _, err := conn.ExecContext(ctx, sql.String()); err != nil {
-		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") // fails if BEGIN did
+		_ = rollback(ctx, conn)
 		return fmt.Errorf("update views: %w", err)
 	}
 	s.segmentCount.Store(int64(len(s.segments)))
@@ -299,13 +344,20 @@ func (s *Store) makeRoom(ctx context.Context, size int64) error {
 		if used+need <= s.opts.MaxBytes-s.opts.MaxBytes/segmentsPerCap/2 {
 			return nil
 		}
-		if removed, err := s.removeDamaged(); err != nil {
+		if removed, err := s.removeDamaged(time.Now().Add(time.Hour)); err != nil {
 			return fmt.Errorf("delete damaged segments: %w", err)
 		} else if removed {
 			continue
 		}
 		if len(s.segments) == 1 {
-			return ErrStorageFull
+			if len(s.detached) == 0 {
+				return ErrStorageFull
+			}
+			if err := removeDatabase(s.segmentPath(s.detached[0].segment)); err != nil {
+				return err
+			}
+			s.detached = s.detached[1:]
+			continue
 		}
 		freed, err := s.dropOldest(ctx)
 		if err != nil {
@@ -323,6 +375,9 @@ func (s *Store) ApplyRetention(ctx context.Context, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := s.reattach(ctx); err != nil {
+		return err
+	}
 	// Rotating here lets data expire even if nothing new arrives.
 	if err := s.rotateIfNeeded(ctx); isDetached(err) {
 		if err := s.replaceActive(ctx, err); err != nil {
@@ -348,6 +403,10 @@ func (s *Store) ApplyRetention(ctx context.Context, now time.Time) error {
 		if _, err := s.dropOldest(ctx); err != nil {
 			return err
 		}
+	}
+
+	if _, err := s.removeDamaged(cutoff); err != nil {
+		return fmt.Errorf("delete damaged segments: %w", err)
 	}
 
 	_, err := s.db.ExecContext(ctx, "DELETE FROM usage_daily WHERE day < ?::DATE", now.Add(-usageRetention).UTC())

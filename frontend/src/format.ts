@@ -20,7 +20,9 @@ export function formatDecimal(n: number): string {
 export function formatMs(ms: number | null): string {
   if (ms === null) return "–";
   if (ms < 10) return `${decimal.format(ms)} ms`;
-  return ms < 1000 ? `${whole.format(ms)} ms` : `${decimal.format(ms / 1000)} s`;
+  if (ms < 1000) return `${whole.format(ms)} ms`;
+  if (ms < 120_000) return `${decimal.format(ms / 1000)} s`;
+  return ms < 7_200_000 ? `${decimal.format(ms / 60_000)} min` : `${decimal.format(ms / 3_600_000)} h`;
 }
 
 /** A share in percent. A small one never reads as zero, nor a large one as all. */

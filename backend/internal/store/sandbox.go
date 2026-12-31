@@ -24,35 +24,40 @@ type Table struct {
 //
 // Checking the statement type is not enough: DuckDB reports
 // "WITH x AS (DELETE ...) SELECT ..." as a SELECT, and its driver runs every
-// statement of a list. So there are independent guards. Only known functions
-// can be used (see checkUntrusted), the query()
-// function accepts a single SELECT and nothing else, the transaction is
-// read-only, and the whole database is cut off from other files and the network
-// (see Store.initialize).
+// statement of a list. So there are independent guards. Only known tables and
+// functions can be used, and the query has a limited size (see checkUntrusted).
+// The query() function accepts a single SELECT and nothing else, the transaction
+// is read-only, and the whole database is cut off from other files and the
+// network (see Store.initialize).
+//
+// Only one of these queries runs at a time, as their memory is not limited as
+// tightly as that of our own.
 func (s *Store) QueryUntrusted(ctx context.Context, query string, maxRows int) (Table, error) {
 	out := Table{Rows: [][]*string{}}
 	if !utf8.ValidString(query) || strings.ContainsRune(query, 0) {
 		return out, errors.New("the query is not valid text")
 	}
-	err := s.withReader(ctx, func(ctx context.Context) (err error) {
+	select {
+	case s.untrusted <- struct{}{}:
+		defer func() { <-s.untrusted }()
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
+	err := s.withReader(ctx, func(ctx context.Context) error {
 		conn, err := s.db.Conn(ctx)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
+		defer func() { _ = rollback(ctx, conn) }()
 		if _, err := conn.ExecContext(ctx, "BEGIN TRANSACTION READ ONLY"); err != nil {
 			return err
 		}
-		defer func() {
-			_, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-			err = errors.Join(err, rbErr)
-		}()
-
 		if err := checkUntrusted(ctx, conn, query); err != nil {
 			return err
 		}
 		rows, err := conn.QueryContext(ctx, fmt.Sprintf(
-			"SELECT COLUMNS(*)::VARCHAR FROM query(%s) LIMIT %d", quote(query), maxRows+1))
+			`SELECT left(COLUMNS(*)::VARCHAR, %d) AS '\0' FROM query(%s) LIMIT %d`, maxCellRunes+1, quote(query), maxRows+1))
 		if err != nil {
 			return err
 		}

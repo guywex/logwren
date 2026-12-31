@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -100,7 +101,7 @@ func TestInvalidParameters(t *testing.T) {
 	server, _ := newServer(t, nil)
 	for _, path := range []string{
 		"/v1/logs?limit=0", "/v1/logs?limit=1001", "/v1/logs?limit=x", "/v1/logs?level=fatal",
-		"/v1/logs?range=1", "/v1/logs?range=-1h", "/v1/overview?range=0s", "/v1/overview?range=9999h",
+		"/v1/logs?range=1", "/v1/logs?q=%ff", "/v1/overview?service=a%ffb", "/v1/logs?range=-1h", "/v1/overview?range=0s", "/v1/overview?range=9999h",
 		"/v1/overview?from=2026-01-01T00:00:00Z", "/v1/overview?from=2026-01-01T00:00:00Z&to=2025-01-01T00:00:00Z",
 	} {
 		if msg, _ := getJSON(t, server.URL+path, 400)["error"].(string); msg == "" {
@@ -247,5 +248,30 @@ func TestAskErrors(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusUnsupportedMediaType {
 		t.Errorf("text/plain: status %d", res.StatusCode)
+	}
+}
+
+func TestBusy(t *testing.T) {
+	a := New(nil, Options{})
+	handler := a.respond(func(*http.Request) (any, error) { return "ok", nil })
+	get := func(ctx context.Context, body io.Reader) int {
+		w := httptest.NewRecorder()
+		handler(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stats", body))
+		return w.Code
+	}
+	if code := get(t.Context(), strings.NewReader("x")); code != http.StatusBadRequest {
+		t.Errorf("with a body: status %d", code)
+	}
+	if !a.responding.TryAcquire(maxResponses) {
+		t.Fatal("a request did not give back its place")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if code := get(ctx, nil); code != http.StatusServiceUnavailable {
+		t.Errorf("when busy: status %d", code)
+	}
+	a.responding.Release(maxResponses)
+	if code := get(t.Context(), nil); code != http.StatusOK {
+		t.Errorf("afterwards: status %d", code)
 	}
 }

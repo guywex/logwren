@@ -2,6 +2,7 @@ import { Activity, LogOut, Moon, ScrollText, Sparkles, Sun, TriangleAlert, type 
 import { useEffect, useState } from "react";
 import { usePoll, useSession } from "./api";
 import { AssistantTab } from "./AssistantTab";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Login } from "./Login";
 import { LogsTab } from "./LogsTab";
 import { OverviewTab } from "./OverviewTab";
@@ -21,7 +22,7 @@ export function App() {
   if (!error) return null;
   return (
     <main className="mx-auto max-w-sm px-4 pt-24">
-      <ErrorNote>Cannot load the dashboard: {error}. Reload the page to try again.</ErrorNote>
+      <ErrorNote>Cannot load the dashboard: {error}. Trying again.</ErrorNote>
     </main>
   );
 }
@@ -83,8 +84,13 @@ function Dashboard({ user, onLogout }: { user: string; onLogout: () => Promise<v
       {services.error && <ErrorNote>Cannot load services: {services.error}. Trying again.</ErrorNote>}
 
       <main className="flex flex-col gap-4">
-        {route.tab === "overview" && <OverviewTab route={route} services={names} />}
-        {route.tab === "logs" && <LogsTab route={route} services={names} />}
+        <ErrorBoundary
+          resetKey={formatRoute(route)}
+          fallback={<ErrorNote>This view cannot be shown. Change the filters or reload the page.</ErrorNote>}
+        >
+          {route.tab === "overview" && <OverviewTab route={route} services={names} />}
+          {route.tab === "logs" && <LogsTab route={route} services={names} />}
+        </ErrorBoundary>
         {/* Stays mounted, so that switching tabs does not stop an investigation. */}
         <div hidden={route.tab !== "assistant"}>
           <AssistantTab question={route.question} />
@@ -104,18 +110,33 @@ export function ErrorNote({ children }: { children: React.ReactNode }) {
 }
 
 const THEME_KEY = "logwren-theme";
-const isTheme = (value: unknown) => value === "light" || value === "dark";
+type Theme = "light" | "dark";
+
+/** Returns nothing if there is no choice, or if the browser blocks storage. */
+function savedTheme(): Theme | undefined {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === "light" || saved === "dark" ? saved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveTheme(theme: Theme) {
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    // The choice lasts until the page is reloaded.
+  }
+}
 
 function ThemeButton() {
   // Follows the system until the user chooses.
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (isTheme(saved)) return saved as "light" | "dark";
-    return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  });
+  const [chosen, setChosen] = useState(savedTheme);
   useEffect(() => {
-    if (isTheme(localStorage.getItem(THEME_KEY))) document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    if (chosen) document.documentElement.dataset.theme = chosen;
+  }, [chosen]);
+  const theme = chosen ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   const next = theme === "dark" ? "light" : "dark";
   const Icon = theme === "dark" ? Sun : Moon;
   return (
@@ -124,8 +145,8 @@ function ThemeButton() {
       className="rounded-md p-1.5 hover:bg-hover hover:text-ink"
       aria-label={`Use the ${next} theme`}
       onClick={() => {
-        localStorage.setItem(THEME_KEY, next);
-        setTheme(next);
+        saveTheme(next);
+        setChosen(next);
       }}
     >
       <Icon className="size-4" aria-hidden />

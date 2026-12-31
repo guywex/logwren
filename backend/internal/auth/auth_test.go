@@ -24,7 +24,7 @@ func newTest(t *testing.T, trustProxy bool) (*Auth, http.Handler, *time.Time) {
 
 func open(t *testing.T, creds Credentials, dir string, trustProxy bool) (*Auth, http.Handler, *time.Time) {
 	t.Helper()
-	a, err := New(creds, dir, trustProxy)
+	a, err := New(creds, dir, func(*http.Request) bool { return trustProxy })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestBearerTokens(t *testing.T) {
 		{"GET", "/read", "Bearer ", 401},
 		{"GET", "/read", "Bearer wrong", 401},
 		{"GET", "/read", "Basic " + testCreds.Password, 401},
-		{"GET", "/read", "Bearer " + testCreds.IngestKey, 401}, // writes only
+		{"GET", "/read", "Bearer " + testCreds.IngestKey, 403}, // writes only
 		{"GET", "/read", "bearer " + testCreds.Password, 204},
 		{"POST", "/write", "", 401},
 		{"POST", "/write", "Bearer " + testCreds.Password, 401},
@@ -163,6 +163,11 @@ func TestSessionLimit(t *testing.T) {
 func TestWrongPasswords(t *testing.T) {
 	_, h, now := newTest(t, false)
 	existing := login(t, h)
+	for range maxFailures + 1 {
+		if rec := send(h, "GET", "/read", "", bearer(testCreds.IngestKey)); rec.Code != 403 {
+			t.Fatalf("the ingest key counts as a wrong password: status %d", rec.Code)
+		}
+	}
 	right := `{"password":"` + testCreds.Password + `"}`
 	for i := range maxFailures {
 		// Both ways to use the password share one limit.
@@ -208,22 +213,25 @@ func TestWrongPasswordsFromManyAddresses(t *testing.T) {
 		t.Errorf("another IPv6 network: status %d", code)
 	}
 
-	for i := range uint32(maxAddresses) {
+	for i := uint32(0); len(a.failures) < maxAddresses; i++ {
 		addr := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
 		a.failures[netip.PrefixFrom(addr, 32)] = maxFailures
 	}
-	size := len(a.failures)
-	for range maxFailures + 1 {
-		if code := send(h, "GET", "/read", "", bearer(testCreds.Password), from("192.0.2.99:1")).Code; code != 204 {
-			t.Fatalf("right password while there are too many addresses: status %d", code)
+	// Everyone else can still log in, but is limited as before.
+	if code := send(h, "GET", "/read", "", bearer(testCreds.Password), from("192.0.2.99:1")).Code; code != 204 {
+		t.Errorf("right password while there are too many addresses: status %d", code)
+	}
+	for i := range maxFailures + 1 {
+		want := 401
+		if i == maxFailures {
+			want = 429
+		}
+		if code := send(h, "GET", "/read", "", bearer("wrong"), from("192.0.2.99:1")).Code; code != want {
+			t.Errorf("wrong password %d: status %d, want %d", i, code, want)
 		}
 	}
-	start := time.Now()
-	if code := send(h, "GET", "/read", "", bearer("wrong"), from("192.0.2.99:1")).Code; code != 401 || time.Since(start) < crowdDelay {
-		t.Errorf("wrong password: status %d after %v", code, time.Since(start))
-	}
-	if len(a.failures) != size {
-		t.Error("the table of addresses has no limit")
+	if len(a.failures) > maxAddresses {
+		t.Errorf("the table has %d addresses", len(a.failures))
 	}
 }
 
@@ -329,6 +337,14 @@ func TestCredentials(t *testing.T) {
 	mixed, _, err := LoadOrCreate(dir, Credentials{Password: "chosen"})
 	if err != nil || mixed != (Credentials{Password: "chosen", IngestKey: made.IngestKey}) {
 		t.Errorf("with a chosen password: %+v, %v", mixed, err)
+	}
+
+	if err := Reset(dir); err != nil {
+		t.Fatal(err)
+	}
+	reset, _, err := LoadOrCreate(dir, Credentials{})
+	if err != nil || reset.Password == made.Password || reset.IngestKey == made.IngestKey {
+		t.Errorf("after a reset: %+v, %v", reset, err)
 	}
 
 	for _, broken := range []string{"", "{", "{}", `{"password":"x"}`} {

@@ -3,6 +3,7 @@ import { useState } from "react";
 import Markdown from "react-markdown";
 import { useInvestigation, usePoll, type AssistantStatus, type Query } from "./api";
 import { ErrorNote } from "./App";
+import { ErrorBoundary } from "./ErrorBoundary";
 
 const EXAMPLES = [
   "Why did errors spike in the last 15 minutes?",
@@ -119,7 +120,7 @@ function QuestionForm({ initial, disabled, running, onAsk, onStop }: FormProps) 
           <button
             key={example}
             type="button"
-            className="button h-8"
+            className="button h-auto min-h-8 py-1 text-left"
             disabled={disabled || running}
             onClick={() => {
               setText(example);
@@ -150,9 +151,32 @@ function SetupNote() {
   );
 }
 
-function Answer({ text }: { text: string }) {
+/**
+ * Whether the Markdown parser can handle a text. Nesting makes it slow, and
+ * thousands of levels crash the browser. Real answers are far below this, but
+ * text in the logs may talk a model into something else.
+ */
+export function isSimpleMarkdown(text: string): boolean {
   return (
-    <div className="flex flex-col gap-2 leading-relaxed [&_code]:font-mono [&_code]:text-[13px] [&_code]:break-words [&_li]:ml-5 [&_ol]:list-decimal [&_ul]:list-disc">
+    text.length <= 8000 &&
+    !/^(?:[ \t]*(?:[>*+-]|\d{1,9}[.)])){12}/m.test(text) &&
+    (text.match(/[*_[\]]/g)?.length ?? 0) <= 500
+  );
+}
+
+function Answer({ text }: { text: string }) {
+  const plain = <p className="min-w-0 leading-relaxed break-words whitespace-pre-wrap">{text}</p>;
+  if (!isSimpleMarkdown(text)) return plain;
+  return (
+    <ErrorBoundary resetKey={text} fallback={plain}>
+      <Formatted text={text} />
+    </ErrorBoundary>
+  );
+}
+
+function Formatted({ text }: { text: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-2 leading-relaxed break-words [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-[13px] [&_code]:break-words [&_li]:ml-5 [&_ol]:list-decimal [&_ul]:list-disc">
       {/* Text from logs can end up in the answer. Without links and images, it
           cannot send the reader or any data elsewhere. */}
       <Markdown

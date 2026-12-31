@@ -17,7 +17,8 @@ see an error.
 
 ## Quick start
 
-You need Docker with Compose.
+You need Docker with Compose, and 2 GB of free memory. For a smaller machine, see
+[Guardrails](#guardrails).
 
 ```bash
 docker compose --profile demo up --build -d
@@ -39,7 +40,7 @@ Leave out `--profile demo` to run only the server. To stop everything and
 delete the data, including the credentials:
 
 ```bash
-docker compose --profile demo down -v
+docker compose --profile demo --profile https down -v
 ```
 
 ### Turn on the assistant
@@ -102,8 +103,8 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$INGEST_KEY"
 ```
 
-Metrics are not supported, so set `OTEL_METRICS_EXPORTER=none` if your SDK
-exports them by default. OTLP over gRPC is not supported either.
+Metrics are not supported and get status `501`, so set `OTEL_METRICS_EXPORTER=none`
+if your SDK exports them by default. OTLP over gRPC is not supported either.
 
 ### Plain JSON
 
@@ -140,10 +141,12 @@ from that request was kept, so send it again. Status `413` means that the batch
 must be split.
 
 Bodies can be gzipped. The limits are 10 MB (after decompression), 50,000 events
-and a million JSON values per request, and 256 bytes for service names and IDs.
+and a million JSON values per request, 256 bytes for service
+names and IDs, and one year for durations. Invisible characters in names become `�`.
 Messages are cut at 16 KB. So are the texts in metadata that is larger than 16 KB
 in total; if that is not enough, the metadata is dropped. `usage_daily` counts at
-most 1,000 services per day by name, and the rest as `(other)`.
+most 1,000 services per day by name, and the rest as `(other)`. If it still gets
+too large, the services of the oldest days are added up as `(other)` too.
 
 An accepted event is in memory for up to a second before it is written. A crash
 in that time loses it; a normal stop does not.
@@ -156,7 +159,7 @@ in that time loses it; a normal stop does not.
 | `LOGWREN_RETENTION_DAYS` | `7` | Older data is deleted even if there is room. It can outlive this by up to an eighth |
 | `LOGWREN_DEBUG_SAMPLE_RATE` | `0.1` | Share of `DEBUG` logs to keep. Logs of one trace are kept or dropped together. `INFO` and above, and all spans, are never sampled |
 | `LOGWREN_MEMORY_LIMIT_MB` | `512` | Memory for the database engine |
-| `LOGWREN_CONTAINER_MEMORY` | `2g` | Memory for the whole container, which restarts if it needs more. Raise it along with the previous one |
+| `LOGWREN_CONTAINER_MEMORY` | `2g` | Memory for the whole container, which restarts if it needs more. It should be 1.5 GB more than the previous one, and the server warns on its start if it is not. With `LOGWREN_MEMORY_LIMIT_MB=128`, it can be `1664m` |
 
 To change them, copy `.env.example` to `.env`. Nothing is dropped silently:
 `GET /v1/stats` counts every event that was sampled out or dropped, and how much
@@ -183,22 +186,53 @@ data was evicted.
   server's log says who logged in.
 - **Credentials.** The server creates the admin password and the ingest key at
   random and keeps them in its data directory. To choose your own, set
-  `LOGWREN_PASSWORD` and `LOGWREN_INGEST_KEY` in `.env`. To replace created
-  ones, set new values there and run `docker compose up -d`.
+  `LOGWREN_PASSWORD` and `LOGWREN_INGEST_KEY` in `.env`, in single quotes. If the
+  created ones leak, replace them:
+
+  ```bash
+  docker compose exec logwren /logwren credentials reset
+  ```
+
+  ```bash
+  docker compose restart logwren
+  ```
+
 - **Sessions** last 7 days, or until you log out or the password changes. Cookies
   are out of reach for scripts and other sites.
-- **Wrong passwords.** After 10 in 5 minutes, an address has to wait. Docker can
-  hide the addresses of IPv6 clients, which then share one limit. People who are
-  logged in are not affected.
+- **Wrong passwords.** After 10 in 5 minutes, an address has to wait. Docker hides
+  the addresses of clients that use port 8080 on this computer, and can hide those
+  of IPv6 clients, which then share one limit. People who are logged in are not
+  affected.
 - **Overload.** Connections, headers, bodies, and the memory for decoding them are
-  limited, so that a client cannot exhaust the server. Someone with the ingest key
-  can still push out old data by sending a lot of new data. Replace the key if it
-  leaks.
+  limited, so that clients cannot use up the memory of the computer. This does not
+  stop a flood: someone who keeps thousands of connections busy can make the server
+  unreachable while it lasts. If yours is on the internet, limit who can connect
+  with a firewall or VPN if you can. Someone with the ingest key can push out old
+  data by sending a lot of new data. Replace the key if it leaks.
 - **The container** runs without root, with a read-only file system and without
-  Linux capabilities. It has no shell and no system packages.
+  Linux capabilities. It has no shell and no package manager.
 - **Updates.** The server includes DuckDB and the C library, where image scanners
-  do not see them. To get security fixes, update logwren and rebuild with
-  `docker compose build --pull`.
+  do not see them. To get security fixes, update logwren, rebuild it on current base
+  images, and restart it:
+
+  ```bash
+  docker compose build --pull
+  ```
+
+  ```bash
+  docker compose up -d
+  ```
+
+  With HTTPS, update Caddy too. It is the part that faces the internet:
+
+  ```bash
+  docker compose --profile https pull https
+  ```
+
+  ```bash
+  docker compose --profile https up -d
+  ```
+
 - **Data on disk is not encrypted.** Use an encrypted disk, such as LUKS or your
   cloud provider's volume encryption. DuckDB can only encrypt its files securely
   with an extension that it downloads, and logwren does not download code.
@@ -208,9 +242,10 @@ who can write to your logs can put instructions for it there:
 
 - **It can only read.** Each query must be a single `SELECT`, and runs in a
   read-only transaction in a database that cannot open other files or use the
-  network. Only a list of common functions is allowed, because others can crash
-  DuckDB or use up the memory. A query stops after 15 seconds and returns at most
-  50 rows. A question can run 8 queries.
+  network. It can use only our three tables and a list of common functions, and
+  its size is limited, because other queries can crash DuckDB, block it or use up
+  the memory. One such query runs at a time. It stops after 15 seconds and returns
+  at most 50 rows. A question can run 8 queries.
 - **It cannot send data anywhere but to the provider.** Its answers are shown
   without links and images, and the dashboard's content security policy blocks
   requests to other sites.
@@ -235,6 +270,8 @@ as `Authorization: Bearer <password>`.
 | `GET /v1/services`, `/v1/savings`, `/v1/stats`, `/v1/assistant` | |
 | `POST /v1/ask` | JSON body `{"question": "..."}`. Streams one JSON object per line |
 
+Status `503` means that the server is busy or that a query took too long.
+
 `range` is a duration that ends now, such as `15m` or `24h`. Use `from` and `to`
 with RFC 3339 times instead for a fixed period.
 
@@ -252,7 +289,10 @@ HTTP ──> validate ──> sample DEBUG ──> bounded queue ──> batch w
   `DELETE` and `CHECKPOINT` in one file, went over its limit in our tests:
   DuckDB seldom shrinks files, and compaction needs room for a second copy.
 - **Self-repair.** If DuckDB gives up on a segment, for example because it ran out
-  of memory, logwren opens it again for reading and continues with a new one.
+  of memory, logwren continues with a new one and opens the old one again. That can
+  take a few seconds, in which its data is missing from queries. A file that cannot
+  be opened for 10 minutes is renamed to `*.damaged`, and deleted when its data
+  would have expired or the space is needed.
 - **No indexes.** Data arrives roughly in time order, so DuckDB's built-in
   min/max statistics already let a time filter skip most of it.
 - **`usage_daily`** counts what was received before sampling. It is kept for 400
@@ -320,5 +360,8 @@ with `go test ./...` in `backend`, and `npm test` and `npm run lint` in
 ## License
 
 [Apache License 2.0](LICENSE)
+
+The image has the licenses of the libraries it contains in `/licenses`, and the
+dashboard serves those of its own at `/licenses.md`.
 
 logwren is not affiliated with Datadog. Datadog is a trademark of Datadog, Inc.

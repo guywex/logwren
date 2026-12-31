@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Signal is the kind of telemetry an event carries. It selects the table the
@@ -51,6 +51,8 @@ const (
 	maxMessage  = 16 << 10
 	maxMetadata = 16 << 10
 	maxIDLength = 256 // also for names
+	// A longer duration is a mistake, and would ruin every chart it is in.
+	maxDurationMS = 365 * 24 * 3600 * 1000
 )
 
 // Event is one log record or one span. For spans, Message is the operation name
@@ -78,10 +80,17 @@ func (e *Event) Size() int64 {
 		len(e.TraceID) + len(e.SpanID) + len(e.ParentSpanID) + len(e.Kind) + len(e.Metadata))
 }
 
+var errLongID = fmt.Errorf("service_name and IDs can have up to %d bytes", maxIDLength)
+
 // Normalize cleans the event in place and reports why it cannot be stored, if
 // it cannot. Events older than maxAge are refused because retention would
 // delete them immediately.
 func (e *Event) Normalize(now time.Time, maxAge time.Duration) error {
+	// Check this first: all records of an OTLP resource share one name, so
+	// cleaning a long one for each of them takes gigabytes.
+	if max(len(e.Service), len(e.TraceID), len(e.SpanID), len(e.ParentSpanID)) > maxIDLength {
+		return errLongID
+	}
 	e.Service = cleanID(e.Service)
 	e.TraceID = strings.ToLower(cleanID(e.TraceID))
 	e.SpanID = strings.ToLower(cleanID(e.SpanID))
@@ -95,9 +104,9 @@ func (e *Event) Normalize(now time.Time, maxAge time.Duration) error {
 	case strings.TrimSpace(e.Message) == "":
 		return errors.New("message is required")
 	case max(len(e.Service), len(e.TraceID), len(e.SpanID), len(e.ParentSpanID)) > maxIDLength:
-		return fmt.Errorf("service_name and IDs can have up to %d bytes", maxIDLength)
-	case e.DurationMS != nil && (*e.DurationMS < 0 || math.IsNaN(*e.DurationMS) || math.IsInf(*e.DurationMS, 0)):
-		return errors.New("duration_ms must be a non-negative number")
+		return errLongID
+	case e.DurationMS != nil && !(*e.DurationMS >= 0 && *e.DurationMS <= maxDurationMS): // also refuses NaN
+		return errors.New("duration_ms must be from 0 to one year")
 	}
 
 	if e.Timestamp.IsZero() {
@@ -186,8 +195,15 @@ func cutTexts(v any, limit int) any {
 	return v
 }
 
+// cleanID also replaces characters that are invisible or change the direction of
+// the text, because they make different names look the same.
 func cleanID(s string) string {
-	return strings.TrimSpace(strings.ToValidUTF8(s, "\uFFFD"))
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf) {
+			return unicode.ReplacementChar
+		}
+		return r // Map replaces invalid UTF-8 as well
+	}, s))
 }
 
 // NormalizeLevel maps the names used by common logging libraries to the four
@@ -215,7 +231,7 @@ func normalizeKind(kind string) (string, error) {
 	case KindServer, KindClient, KindInternal, KindProducer, KindConsumer:
 		return k, nil
 	default:
-		return "", fmt.Errorf("unknown span kind %q", kind)
+		return "", fmt.Errorf("unknown span kind %.50q", kind)
 	}
 }
 

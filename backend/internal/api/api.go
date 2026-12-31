@@ -11,7 +11,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sync/semaphore"
 
 	"logwren/internal/assistant"
 	"logwren/internal/event"
@@ -26,6 +30,14 @@ const (
 	maxLogLimit     = 1000
 	maxQuestion     = 2000 // bytes
 	askWriteTimeout = 30 * time.Second
+
+	// maxResponses bounds the memory for answers. One can have 1000 long logs.
+	maxResponses = 8
+	// maxResponseWait and responseTimeout are how long a request waits for its
+	// turn, and how long it can take after that.
+	maxResponseWait = 10 * time.Second
+	responseTimeout = store.QueryTimeout + 15*time.Second
+	healthEvery     = time.Second
 )
 
 // Options are the parts of the server that the API reports on.
@@ -44,21 +56,29 @@ type API struct {
 	// asking holds a token for the running investigation. One at a time keeps
 	// a stuck button from running up a bill.
 	asking chan struct{}
+
+	responding *semaphore.Weighted
+
+	health struct {
+		sync.Mutex
+		checked time.Time
+		err     error
+	}
 }
 
 func New(db *store.Store, opts Options) *API {
-	return &API{db: db, opts: opts, now: time.Now, asking: make(chan struct{}, 1)}
+	return &API{db: db, opts: opts, now: time.Now, asking: make(chan struct{}, 1), responding: semaphore.NewWeighted(maxResponses)}
 }
 
 // Register adds the routes to mux. They return telemetry, so the caller must
 // protect them.
 func (a *API) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/stats", respond(a.stats))
-	mux.HandleFunc("GET /v1/services", respond(a.services))
-	mux.HandleFunc("GET /v1/overview", respond(a.overview))
-	mux.HandleFunc("GET /v1/savings", respond(a.savings))
-	mux.HandleFunc("GET /v1/logs", respond(a.logs))
-	mux.HandleFunc("GET /v1/assistant", respond(a.assistantStatus))
+	mux.HandleFunc("GET /v1/stats", a.respond(a.stats))
+	mux.HandleFunc("GET /v1/services", a.respond(a.services))
+	mux.HandleFunc("GET /v1/overview", a.respond(a.overview))
+	mux.HandleFunc("GET /v1/savings", a.respond(a.savings))
+	mux.HandleFunc("GET /v1/logs", a.respond(a.logs))
+	mux.HandleFunc("GET /v1/assistant", a.respond(a.assistantStatus))
 	mux.HandleFunc("POST /v1/ask", a.ask)
 }
 
@@ -67,8 +87,28 @@ type badRequest struct{ msg string }
 
 func (e badRequest) Error() string { return e.msg }
 
-func respond(handle func(*http.Request) (any, error)) http.HandlerFunc {
+func (a *API) respond(handle func(*http.Request) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		for name := range r.URL.Query() {
+			if !utf8.ValidString(r.URL.Query().Get(name)) {
+				writeError(w, http.StatusBadRequest, "the parameters must be valid UTF-8")
+				return
+			}
+		}
+		if r.ContentLength != 0 { // a client that is busy sending does not read the answer
+			writeError(w, http.StatusBadRequest, "a GET request cannot have a body")
+			return
+		}
+		wait, cancel := context.WithTimeout(r.Context(), maxResponseWait)
+		defer cancel()
+		if err := a.responding.Acquire(wait, 1); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "the server is busy, try again later")
+			return
+		}
+		defer a.responding.Release(1)
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			slog.Error("could not set a time limit", "error", err)
+		}
 		out, err := handle(r)
 		var bad badRequest
 		switch {
@@ -87,9 +127,20 @@ func respond(handle func(*http.Request) (any, error)) http.HandlerFunc {
 }
 
 // Health tells a supervisor whether the server works. It reveals nothing else.
+// Anyone can ask, so all requests share one check.
 func (a *API) Health(w http.ResponseWriter, r *http.Request) {
-	if err := a.db.Ping(r.Context()); err != nil {
-		slog.Error("health check failed", "error", err)
+	a.health.Lock()
+	if time.Since(a.health.checked) >= healthEvery {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), store.QueryTimeout)
+		if a.health.err = a.db.Ping(ctx); a.health.err != nil {
+			slog.Error("health check failed", "error", a.health.err)
+		}
+		cancel()
+		a.health.checked = time.Now()
+	}
+	err := a.health.err
+	a.health.Unlock()
+	if err != nil {
 		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -114,7 +165,7 @@ func (a *API) overview(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.db.Overview(r.Context(), to, to.Sub(from), r.FormValue("service"))
+	return a.db.Overview(r.Context(), to, to.Sub(from), r.URL.Query().Get("service"))
 }
 
 type savings struct {
@@ -159,12 +210,12 @@ func (a *API) logs(r *http.Request) (any, error) {
 		return nil, err
 	}
 	limit := defaultLogLimit
-	if v := r.FormValue("limit"); v != "" {
+	if v := r.URL.Query().Get("limit"); v != "" {
 		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > maxLogLimit {
 			return nil, badRequest{fmt.Sprintf("limit: want an integer from 1 to %d", maxLogLimit)}
 		}
 	}
-	level := strings.ToUpper(r.FormValue("level"))
+	level := strings.ToUpper(r.URL.Query().Get("level"))
 	switch level {
 	case "", event.LevelDebug, event.LevelInfo, event.LevelWarn, event.LevelError:
 	default:
@@ -173,10 +224,10 @@ func (a *API) logs(r *http.Request) (any, error) {
 	rows, more, err := a.db.Logs(r.Context(), store.LogFilter{
 		From:    from,
 		To:      to,
-		Service: r.FormValue("service"),
+		Service: r.URL.Query().Get("service"),
 		Level:   level,
-		TraceID: r.FormValue("trace_id"),
-		Search:  r.FormValue("q"),
+		TraceID: r.URL.Query().Get("trace_id"),
+		Search:  r.URL.Query().Get("q"),
 		Limit:   limit,
 	})
 	return struct {
@@ -187,16 +238,16 @@ func (a *API) logs(r *http.Request) (any, error) {
 
 // timeRange reads either from and to, or range, which ends now.
 func (a *API) timeRange(r *http.Request) (from, to time.Time, err error) {
-	if r.FormValue("from") != "" || r.FormValue("to") != "" {
-		from, errFrom := time.Parse(time.RFC3339, r.FormValue("from"))
-		to, errTo := time.Parse(time.RFC3339, r.FormValue("to"))
+	if r.URL.Query().Get("from") != "" || r.URL.Query().Get("to") != "" {
+		from, errFrom := time.Parse(time.RFC3339, r.URL.Query().Get("from"))
+		to, errTo := time.Parse(time.RFC3339, r.URL.Query().Get("to"))
 		if errFrom != nil || errTo != nil {
 			return from, to, badRequest{"from and to: want two RFC 3339 times"}
 		}
 		return a.checkRange(from, to)
 	}
 	length := defaultRange
-	if v := r.FormValue("range"); v != "" {
+	if v := r.URL.Query().Get("range"); v != "" {
 		if length, err = time.ParseDuration(v); err != nil {
 			return from, to, badRequest{"range: want a duration such as 15m or 24h"}
 		}

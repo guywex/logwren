@@ -39,7 +39,7 @@ func NewAnthropic(apiKey, model string, opts ...option.RequestOption) Provider {
 	if model == "" {
 		model = defaultAnthropicModel
 	}
-	opts = append([]option.RequestOption{option.WithoutEnvironmentDefaults(), option.WithAPIKey(apiKey)}, opts...)
+	opts = append([]option.RequestOption{option.WithoutEnvironmentDefaults(), option.WithAPIKey(apiKey), option.WithMiddleware(limitResponse)}, opts...)
 	return &anthropicProvider{client: anthropic.NewClient(opts...), model: model}
 }
 

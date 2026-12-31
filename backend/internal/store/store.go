@@ -9,11 +9,13 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,12 +49,15 @@ type Store struct {
 	// mu serializes writes and segment changes. Queries do not take it.
 	mu       sync.Mutex
 	segments []segment // oldest first, never empty once open
+	detached []*detachedSegment
 
 	// Read without mu, so that statistics never wait for a write.
 	segmentCount, evictedBytes atomic.Int64
 
 	// readers limits how many queries run at once.
 	readers chan struct{}
+	// untrusted lets one query of QueryUntrusted run at a time.
+	untrusted chan struct{}
 }
 
 // Open opens the database in opts.Dir, creating it if needed.
@@ -62,7 +67,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("resolve data directory: %w", err)
 	}
 	opts.Dir = dir
-	s := &Store{opts: opts, readers: make(chan struct{}, maxReaders)}
+	s := &Store{opts: opts, readers: make(chan struct{}, maxReaders), untrusted: make(chan struct{}, 1)}
 	if err := os.MkdirAll(s.segmentDir(), 0o750); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
@@ -121,7 +126,16 @@ func (s *Store) Close() error {
 // Ping reports whether the database and all segments can answer queries.
 func (s *Store) Ping(ctx context.Context) error {
 	var n int
-	return s.db.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM log_rows LIMIT 1)").Scan(&n)
+	err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM log_rows LIMIT 1)").Scan(&n)
+	if isOutOfMemory(err) {
+		return nil // busy with other queries and writes, not broken
+	}
+	return err
+}
+
+func isOutOfMemory(err error) bool {
+	var dbErr *duckdb.Error
+	return errors.As(err, &dbErr) && dbErr.Type == duckdb.ErrorTypeOutOfMemory
 }
 
 // errUnrepaired means that a segment broke and could not be replaced.
@@ -142,17 +156,23 @@ func (s *Store) Write(ctx context.Context, events []event.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	err := s.write(ctx, events)
-	if !isDetached(err) {
+	if err := s.reattach(ctx); err != nil {
 		return err
 	}
-	if repairErr := s.replaceActive(ctx, err); repairErr != nil {
-		return repairErr
+	err := s.write(ctx, events)
+	broken := isDetached(err)
+	if broken {
+		if repairErr := s.replaceActive(ctx, err); repairErr != nil {
+			return repairErr
+		}
 	}
-	if isCommitted(err) {
+	if errors.Is(err, errCommitted) {
 		return nil
 	}
-	return s.write(ctx, events)
+	if broken {
+		return s.write(ctx, events)
+	}
+	return err
 }
 
 func (s *Store) write(ctx context.Context, events []event.Event) error {
@@ -252,11 +272,48 @@ const (
 	maxUsageBytes = 512 // for one row, with its index entry
 )
 
+// mergeOldUsage makes room by counting the older half of the days that still
+// have separate services as OtherServices. The totals of each day stay the same.
+func mergeOldUsage(ctx context.Context, conn *sql.Conn) error {
+	var until *time.Time
+	if err := conn.QueryRowContext(ctx, `
+		SELECT quantile_disc(day, 0.5) FROM (
+			SELECT DISTINCT day FROM usage_daily WHERE service_name <> ? AND day < current_date)`, OtherServices).Scan(&until); err != nil {
+		return fmt.Errorf("find old usage: %w", err)
+	}
+	if until == nil {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO usage_daily
+			SELECT day, signal, $1, level, sum(received_events), sum(received_bytes), sum(sampled_out_events)
+			FROM usage_daily WHERE service_name <> $1 AND day <= $2::DATE GROUP BY ALL
+		ON CONFLICT DO UPDATE SET
+			received_events    = received_events    + excluded.received_events,
+			received_bytes     = received_bytes     + excluded.received_bytes,
+			sampled_out_events = sampled_out_events + excluded.sampled_out_events`, OtherServices, *until); err != nil {
+		return fmt.Errorf("merge old usage: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "DELETE FROM usage_daily WHERE service_name <> $1 AND day <= $2::DATE", OtherServices, *until); err != nil {
+		return fmt.Errorf("delete merged usage: %w", err)
+	}
+	return nil
+}
+
 // limitServices counts services as OtherServices once there are too many.
 func (s *Store) limitServices(ctx context.Context, conn *sql.Conn, usage map[UsageKey]Usage) (map[UsageKey]Usage, error) {
 	var total int64
 	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM usage_daily").Scan(&total); err != nil {
 		return nil, fmt.Errorf("count usage: %w", err)
+	}
+	maxRows := s.opts.MaxBytes / usagePerCap / maxUsageBytes
+	if total+int64(len(usage)) > maxRows {
+		if err := mergeOldUsage(ctx, conn); err != nil {
+			return nil, err
+		}
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM usage_daily").Scan(&total); err != nil {
+			return nil, fmt.Errorf("count usage: %w", err)
+		}
 	}
 	known := map[UsageKey]bool{}
 	services := map[time.Time]map[string]bool{}
@@ -281,7 +338,6 @@ func (s *Store) limitServices(ctx context.Context, conn *sql.Conn, usage map[Usa
 		}
 	}
 
-	maxRows := s.opts.MaxBytes / usagePerCap / maxUsageBytes
 	out := make(map[UsageKey]Usage, len(usage))
 	for k, u := range usage {
 		names := services[k.Day]
@@ -310,7 +366,7 @@ func (s *Store) AddUsage(ctx context.Context, usage map[UsageKey]Usage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.inTx(ctx, func(conn *sql.Conn) error {
+	err := s.inTx(ctx, func(conn *sql.Conn) error {
 		usage, err := s.limitServices(ctx, conn, usage)
 		if err != nil {
 			return err
@@ -333,6 +389,36 @@ func (s *Store) AddUsage(ctx context.Context, usage map[UsageKey]Usage) error {
 		}
 		return nil
 	})
+	if errors.Is(err, errCommitted) {
+		// Trying again would count it twice. If the database cannot be used any
+		// more, the next call reports that.
+		slog.Error("the usage was stored, but the database reported a problem", "error", err)
+		return nil
+	}
+	return err
+}
+
+// errCommitted means that a transaction was stored, and that DuckDB failed after
+// that.
+var errCommitted = errors.New("stored, but the database failed afterwards")
+
+// rollback ends the transaction of conn, if there is one. This has to work even
+// if ctx is what failed, or if BEGIN did: that can leave a transaction in which
+// every later statement fails. So a connection in doubt is not used again.
+func rollback(ctx context.Context, conn *sql.Conn) error {
+	ctx = context.WithoutCancel(ctx)
+	_, err := conn.ExecContext(ctx, "ROLLBACK")
+	for range 10 {
+		if !isOutOfMemory(err) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+		_, err = conn.ExecContext(ctx, "ROLLBACK")
+	}
+	if err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn }) // closes it
+	}
+	return err
 }
 
 // inTx runs fn in a transaction on a single connection. database/sql's own Tx
@@ -345,16 +431,21 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Conn) error) (err error) 
 	defer conn.Close()
 
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		_ = rollback(ctx, conn)
 		return fmt.Errorf("begin: %w", err)
 	}
 	if err := fn(conn); err != nil {
-		// Roll back even if ctx is what failed, or the connection would go
-		// back to the pool inside a transaction.
-		_, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		return errors.Join(err, rbErr)
+		_ = rollback(ctx, conn)
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") // no-op if COMMIT already ended it
+		// COMMIT can also run out of memory when the transaction is stored and
+		// over. DuckDB says so if the transaction itself failed.
+		rbErr := rollback(ctx, conn)
+		over := rbErr != nil && strings.Contains(rbErr.Error(), "no transaction is active")
+		if isDurable(err) || over && !strings.Contains(err.Error(), "Failed to commit") {
+			return fmt.Errorf("%w: %w", errCommitted, err)
+		}
 		return fmt.Errorf("commit: %w", err)
 	}
 	return nil

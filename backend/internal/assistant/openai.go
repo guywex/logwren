@@ -26,7 +26,7 @@ func NewOpenAI(apiKey, model, baseURL string) Provider {
 	if model == "" {
 		model = defaultOpenAIModel
 	}
-	var opts []option.RequestOption
+	opts := []option.RequestOption{option.WithMiddleware(limitResponse)}
 	if apiKey != "" {
 		opts = append(opts, option.WithAPIKey(apiKey))
 	}

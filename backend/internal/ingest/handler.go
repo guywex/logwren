@@ -34,6 +34,9 @@ const (
 	// need: for what is being received, and for decoding, which takes more.
 	maxReceivingBytes = 128 << 20
 	maxDecoding       = 2
+	maxDecodingValues = maxValues
+
+	readTimeout = 30 * time.Second // for a large body on a slow connection
 
 	// maxReportedErrors limits the error list in a response.
 	maxReportedErrors = 10
@@ -54,6 +57,7 @@ type Handler struct {
 
 	receiving *semaphore.Weighted
 	decoding  *semaphore.Weighted
+	values    *semaphore.Weighted
 }
 
 // NewHandler returns a handler that refuses events older than maxAge.
@@ -62,6 +66,7 @@ func NewHandler(sink Submitter, maxAge time.Duration) *Handler {
 		sink: sink, maxAge: maxAge, now: time.Now,
 		receiving: semaphore.NewWeighted(maxReceivingBytes),
 		decoding:  semaphore.NewWeighted(maxDecoding),
+		values:    semaphore.NewWeighted(maxDecodingValues),
 	}
 }
 
@@ -118,6 +123,10 @@ func (h *Handler) serve(signal event.Signal) http.HandlerFunc {
 			writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be "+typeJSON+" or "+typeProtobuf)
 			return
 		}
+		// Only clients with the key get this much time.
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+			slog.Debug("set read deadline", "error", err)
+		}
 		size := int64(maxBodyBytes)
 		if r.ContentLength >= 0 {
 			size = min(size, r.ContentLength)
@@ -142,10 +151,15 @@ func (h *Handler) serve(signal event.Signal) http.HandlerFunc {
 			writeFailure(w, err)
 			return
 		}
-		if err := checkShape(contentType, body); err != nil {
+		values, err := checkShape(contentType, body)
+		if err != nil {
 			writeFailure(w, err)
 			return
 		}
+		if err := h.values.Acquire(r.Context(), int64(values)); err != nil {
+			return
+		}
+		defer h.values.Release(int64(values))
 		b, err := decode(signal, contentType, body)
 		if err != nil {
 			writeFailure(w, err)

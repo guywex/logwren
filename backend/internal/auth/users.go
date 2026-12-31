@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
-	"time"
 )
 
 // Admin is the user who has the password from Credentials.
@@ -107,9 +106,9 @@ func RemoveUser(dir, name string) error {
 type userCache struct {
 	dir string
 
-	mu       sync.Mutex
-	users    Users
-	modified time.Time
+	mu    sync.Mutex
+	users Users
+	file  os.FileInfo // what users came from
 }
 
 // get returns no users if it cannot read them: better to refuse someone than to
@@ -119,10 +118,11 @@ func (c *userCache) get() Users {
 	defer c.mu.Unlock()
 	info, err := os.Stat(filepath.Join(c.dir, usersFile))
 	if errors.Is(err, fs.ErrNotExist) {
-		c.users, c.modified = nil, time.Time{}
+		c.users, c.file = nil, nil
 		return nil
 	}
-	if err == nil && c.users != nil && info.ModTime().Equal(c.modified) {
+	// Each change creates a new file, which can have the same time.
+	if err == nil && c.users != nil && os.SameFile(info, c.file) && info.ModTime().Equal(c.file.ModTime()) {
 		return c.users
 	}
 	var users Users
@@ -134,7 +134,7 @@ func (c *userCache) get() Users {
 		c.users = nil
 		return nil
 	}
-	c.users, c.modified = users, info.ModTime()
+	c.users, c.file = users, info
 	return users
 }
 

@@ -28,10 +28,6 @@ const (
 	maxNetworkFailures = 100
 	networkBits        = 48
 
-	// With more addresses than this server can count, limiting them would lock
-	// everyone out. Wrong passwords only take longer then.
-	crowdDelay = time.Second
-
 	maxLoginBody = 4096
 )
 
@@ -42,7 +38,7 @@ type Auth struct {
 	password, ingestKey digest
 	users               userCache
 	sessions            *sessions
-	trustProxy          bool
+	trustProxy          func(*http.Request) bool
 	now                 func() time.Time
 
 	mu       sync.Mutex
@@ -51,9 +47,9 @@ type Auth struct {
 }
 
 // New returns a checker for the given credentials, and for the users in the data
-// directory dir. With trustProxy, the address of a client comes from the
-// X-Forwarded-For header.
-func New(creds Credentials, dir string, trustProxy bool) (*Auth, error) {
+// directory dir. trustProxy says which requests come from a reverse proxy. The
+// address of their client is in the X-Forwarded-For header.
+func New(creds Credentials, dir string, trustProxy func(*http.Request) bool) (*Auth, error) {
 	open, err := openSessions(dir)
 	if err != nil {
 		return nil, err
@@ -87,6 +83,12 @@ func (a *Auth) RequireUser(next http.Handler) http.Handler {
 		token, ok := bearerToken(r)
 		if !ok {
 			unauthorized(w, "log in, or send your password as a bearer token")
+			return
+		}
+		// Not a guess, but an application with the wrong address. It must not
+		// use up the attempts of the people who share its address.
+		if matches(token, a.ingestKey) {
+			writeError(w, http.StatusForbidden, "the ingest key can only add logs and traces")
 			return
 		}
 		if _, ok := a.checkPassword(w, r, token); ok {
@@ -205,8 +207,6 @@ func (a *Auth) checkPassword(w http.ResponseWriter, r *http.Request, password st
 		clear(a.failures)
 		a.resetAt = now.Add(failureWindow)
 	}
-	_, known := a.failures[addr]
-	crowded := !known && len(a.failures) >= maxAddresses
 	blocked := a.failures[addr] >= maxFailures
 	network, isNetwork := widen(addr)
 	if isNetwork && a.failures[network] >= maxNetworkFailures {
@@ -215,19 +215,13 @@ func (a *Auth) checkPassword(w http.ResponseWriter, r *http.Request, password st
 	if !blocked {
 		user, ok = a.userWith(password)
 	}
-	if !blocked && !ok && !crowded {
-		a.failures[addr]++
+	if !blocked && !ok {
+		a.countFailure(addr)
 		if isNetwork {
-			a.failures[network]++
+			a.countFailure(network)
 		}
 	}
 	a.mu.Unlock()
-	if crowded && !blocked && !ok {
-		select {
-		case <-time.After(crowdDelay):
-		case <-r.Context().Done():
-		}
-	}
 
 	switch {
 	case blocked:
@@ -238,6 +232,18 @@ func (a *Auth) checkPassword(w http.ResponseWriter, r *http.Request, password st
 		unauthorized(w, "wrong password")
 	}
 	return user, ok
+}
+
+// countFailure needs mu. If there are too many addresses, it forgets a random
+// other one. Someone who controls that many has more attempts than this anyway.
+func (a *Auth) countFailure(addr netip.Prefix) {
+	if _, known := a.failures[addr]; !known && len(a.failures) >= maxAddresses {
+		for other := range a.failures { // starts at a random one
+			delete(a.failures, other)
+			break
+		}
+	}
+	a.failures[addr]++
 }
 
 // widen returns the network of an IPv6 address.
@@ -256,7 +262,7 @@ func (a *Auth) clientNetwork(r *http.Request) netip.Prefix {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if a.trustProxy {
+	if a.trustProxy(r) {
 		// The proxy appends the address it saw. The client controls the rest.
 		if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
 			last := values[len(values)-1]

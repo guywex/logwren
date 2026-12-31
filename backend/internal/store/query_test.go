@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -213,12 +214,12 @@ func TestQueryUntrusted(t *testing.T) {
 	}
 
 	mixed, err := s.QueryUntrusted(t.Context(),
-		"SELECT count(*) AS n, NULL AS nothing, max(timestamp) AS t, any_value(metadata->>'k') AS long, [1, 2] AS nested FROM logs", 5)
+		"SELECT count(*) AS n, NULL AS nothing, max(timestamp) AS t, any_value(metadata->>'k') AS long, quantile_disc(1, [0.1, 0.9]) AS nested FROM logs", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
 	row := mixed.Rows[0]
-	if *row[0] != "3" || row[1] != nil || !strings.HasPrefix(*row[2], now.Format(time.DateOnly)) || *row[4] != "[1, 2]" {
+	if *row[0] != "3" || row[1] != nil || !strings.HasPrefix(*row[2], now.Format(time.DateOnly)) || *row[4] != "[1, 1]" {
 		t.Errorf("row = %q %v %q %q", *row[0], row[1], *row[2], *row[4])
 	}
 	if n := len([]rune(*row[3])); n != maxCellRunes+1 {
@@ -248,7 +249,21 @@ func TestUsefulQueriesAreAllowed(t *testing.T) {
 		`SELECT s.name, l.message FROM spans s LEFT JOIN logs l USING (trace_id) WHERE s.timestamp BETWEEN TIMESTAMP '2020-01-01' AND now()::TIMESTAMP`,
 		`SELECT *, lag(n) OVER (PARTITION BY service_name ORDER BY t) AS before, row_number() OVER () FROM
 			(SELECT service_name, date_trunc('hour', timestamp) t, count(*) n FROM logs GROUP BY ALL)`,
-		`SELECT string_agg(DISTINCT service_name, ', ') FROM logs UNION ALL SELECT max(name) FROM spans`,
+		`SELECT service_name AS s FROM logs UNION ALL SELECT max(name) FROM spans ORDER BY s`,
+		`WITH errors AS (SELECT service_name, count(*) AS errors FROM logs WHERE level = 'ERROR' GROUP BY 1),
+			total AS (SELECT service_name, count(*) AS n FROM logs GROUP BY 1)
+			SELECT t.service_name, errors, errors / n AS share FROM total t LEFT JOIN errors e ON e.service_name = t.service_name ORDER BY errors DESC`,
+		`SELECT "count_star()" FROM (SELECT count(*) FROM logs)`,
+		`SELECT * REPLACE (left(message, 100) AS message) FROM (SELECT * EXCLUDE (metadata) FROM logs) WHERE message <> '' ORDER BY ALL`,
+		`SELECT service_name, (SELECT max(duration_ms) FROM spans s WHERE s.trace_id = l.trace_id) AS slowest FROM logs l`,
+		`SELECT l.trace_id FROM logs AS l WHERE l.trace_id IN (SELECT trace_id FROM spans WHERE is_error)`,
+		`SELECT service_name::TEXT, count(*)::INT8, len(message), ucase(level), dayname(timestamp), ifnull(trace_id, '-'), if(level = 'ERROR', 1, 0), mod(5, 2) FROM logs GROUP BY ALL`,
+		`SELECT level, count(*) FROM logs GROUP BY ROLLUP (level) HAVING count(*) > 0`,
+		`SELECT x, y FROM (VALUES (1, 'a'), (2, 'b')) v(x, y) JOIN (SELECT 1 AS one) ON x = one`,
+		`SUMMARIZE logs`,
+		`SELECT level, strftime(timestamp, '%H:%M') FROM logs TABLESAMPLE 50%`,
+		`WITH errors AS (SELECT service_name, count(*) AS errors FROM logs GROUP BY 1) SELECT service_name, errors FROM errors ORDER BY errors DESC`,
+		`SELECT coalesce(a.level, b.level) FROM logs a FULL JOIN logs b ON a.trace_id = b.span_id`,
 		`SELECT DISTINCT ON (service_name) service_name, extract(epoch FROM timestamp), date_diff('second', timestamp, now()::TIMESTAMP) FROM logs`,
 		`SELECT * EXCLUDE (metadata) FROM logs WHERE trace_id IS NULL AND EXISTS (SELECT 1 FROM spans WHERE is_error)`,
 		`SELECT sum(received_events) FROM usage_daily WHERE day >= current_date - 7`,
@@ -322,6 +337,62 @@ func TestQueryUntrustedRefusesEverythingElse(t *testing.T) {
 		"SELECT * FROM range(10)",
 		"WITH RECURSIVE x AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM x) SELECT max(n) FROM x",
 		"PIVOT logs ON level USING list(message)",
+		"SELECT string_agg(message, '') FROM logs",
+		"SELECT max(message, 900000) FROM logs",
+		"SELECT json_extract(message, lower('$..*')) FROM logs",
+		"SELECT regexp_extract(message, '(.*)', ['a']) FROM logs",
+		"SELECT regexp_matches(message, message) FROM logs",
+		"SELECT strftime(timestamp, '" + strings.Repeat("%c", 100) + "') FROM logs",
+		"SELECT COLUMNS(*)::VARCHAR FROM logs",
+		"SELECT count(*) FROM logs GROUP BY CUBE (timestamp, service_name, level, message, trace_id, span_id)",
+		"SELECT quantile_disc(message, [" + strings.Repeat("0.5,", 9) + "0.5]) FROM logs",
+		"SELECT #1, message COLLATE nocase, $1 FROM logs",
+		"SELECT strftime('2026-01-01', message) FROM logs",
+		"SELECT strftime(message, '2026-01-01') FROM logs",
+		"SELECT * FROM logs AT (VERSION => length(repeat('a', 9)))",
+		"SELECT * FROM (SELECT 1 AS x) TABLESAMPLE (repeat('a', 9))",
+		"WITH RECURSIVE x(a, b) USING KEY (a) AS (SELECT 1, 2 UNION SELECT a, b FROM x) SELECT * FROM x",
+		// Things that grow with each step.
+		"SELECT 1 AS c0" + doubling(40, ", c%[1]d + c%[1]d AS c%[2]d"),
+		"SELECT * FROM (SELECT 1 AS c0" + doubling(40, ", (SELECT c%[1]d + c%[1]d) AS c%[2]d") + ")",
+		"WITH a0 AS (SELECT 1 AS x)" + doubling(20, ", a%[2]d AS (SELECT * FROM a%[1]d x, a%[1]d y)") + " SELECT * FROM a20 LIMIT 1",
+		"SELECT * FROM (SELECT *, * FROM (SELECT *, * FROM (SELECT *, * FROM (SELECT *, * FROM logs))))",
+		"SELECT max(length(left(message, -1)))" + strings.Repeat(", max(length(left(message, -1)))", 20) + " FROM logs",
+		"SELECT left(message, -1) AS a, a, a, a, a, a, a, a, a, a FROM logs",
+		"WITH m AS (SELECT lower(message) AS x, upper(message) AS y FROM logs) SELECT 1 FROM m a, m b, m c, m d, m e",
+		"SELECT count(*) FROM logs" + strings.Repeat(", logs", 40),
+		// Whole rows.
+		"SELECT t::VARCHAR FROM (SELECT 1 AS x) t",
+		"SELECT logs FROM logs",
+		"SELECT main.logs FROM logs",
+		"SELECT \"LOGS\"::VARCHAR FROM logs",
+		"SELECT 1 AS t, t::VARCHAR FROM logs t",
+		"SELECT unnamed_subquery::VARCHAR FROM (SELECT 1 AS x)",
+		"SELECT valueslist FROM (VALUES (1))",
+		"SELECT x FROM logs t, (SELECT t::VARCHAR AS x)",
+		"SELECT (SELECT t::VARCHAR FROM (SELECT 1 AS x) t) FROM (SELECT 2 AS t) o",
+		"SELECT (SELECT t::VARCHAR) FROM (SELECT 2 AS x) t",
+		"SELECT t::VARCHAR FROM (SELECT * EXCLUDE (t) FROM (SELECT 1 AS t, 2 AS x)) t",
+		"SELECT t::VARCHAR FROM (SELECT 1 AS a UNION ALL SELECT 1 AS t) t",
+		"SELECT t::VARCHAR FROM (SELECT a.* FROM (SELECT 1 AS x) a, (SELECT 1 AS t) b) t",
+		"SELECT t::VARCHAR FROM (SELECT * FROM (SELECT 1 AS x) a SEMI JOIN (SELECT 1 AS t) b ON true) t",
+		"SELECT level::VARCHAR FROM (SELECT 1 AS x) level ANTI JOIN logs ON true",
+		"SELECT key::VARCHAR FROM (SUMMARIZE logs) key",
+		"SELECT 1 AS t FROM logs t ORDER BY t::VARCHAR",
+		"SELECT level FROM logs ORDER BY COLUMNS(* REPLACE (repeat(message, 9) AS message))",
+		"SELECT upper(a), lower(a), upper(a), lower(a), upper(a) FROM (SELECT level AS a FROM logs UNION ALL SELECT lower(message) FROM logs)",
+		"SELECT \"\u212a\"::VARCHAR FROM (SELECT 1 AS k) \"\u212a\"", // the Kelvin sign, a K for Go but not for DuckDB
+		// Tables that are not ours.
+		"SELECT * FROM '" + s.segmentDir() + "/x.csv'",
+		"SELECT * FROM " + seg + ".main.logs",
+		"SELECT * FROM log_rows",
+		"SELECT * FROM pg_catalog.pg_settings",
+		"SELECT * FROM pg_settings",
+		"SELECT * FROM sqlite_master",
+		"SELECT * FROM duckdb_logs",
+		"SELECT * FROM pragma_database_list",
+		"SHOW memory_limit",
+		"SHOW TABLES",
 		"SELECT '" + strings.Repeat("a", maxQueryBytes) + "'",
 		"SELECT " + strings.Repeat("(", 4000) + "1" + strings.Repeat(")", 4000),
 		"SELECT \x00",
@@ -336,6 +407,14 @@ func TestQueryUntrustedRefusesEverythingElse(t *testing.T) {
 	}
 	// The connection must be usable for writes again.
 	write(t, s, logEvent(time.Now(), ""))
+}
+
+func doubling(steps int, format string) string {
+	var out strings.Builder
+	for i := range steps {
+		fmt.Fprintf(&out, format, i, i+1)
+	}
+	return out.String()
 }
 
 func TestQueryLimits(t *testing.T) {

@@ -1,6 +1,6 @@
 // Package auth protects the server. People log in with a password of their own,
-// or that of the admin, and get a session cookie. Programs that send telemetry use an ingest key, which cannot
-// read anything.
+// or that of the admin, and get a session cookie. Programs that send telemetry
+// use an ingest key, which cannot read anything.
 package auth
 
 import (
@@ -59,10 +59,15 @@ func LoadOrCreate(dir string, configured Credentials) (creds Credentials, create
 	if !errors.Is(err, fs.ErrNotExist) {
 		return creds, false, err
 	}
-	fresh := Credentials{Password: rand.Text(), IngestKey: rand.Text()}
-	if err := writeJSONFile(filepath.Join(dir, fileName), fresh); err != nil {
+	if err := Reset(dir); err != nil {
 		return Credentials{}, false, err
 	}
 	creds, err = Load(dir, configured)
 	return creds, err == nil, err
+}
+
+// Reset replaces the stored credentials with new random ones. A running server
+// keeps the old ones until it restarts.
+func Reset(dir string) error {
+	return writeJSONFile(filepath.Join(dir, fileName), Credentials{Password: rand.Text(), IngestKey: rand.Text()})
 }

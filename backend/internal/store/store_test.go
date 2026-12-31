@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -416,4 +418,150 @@ func TestBrokenSegmentIsReplaced(t *testing.T) {
 		t.Fatal("cannot start again:", err)
 	}
 	write(t, s, logEvent(now, ""))
+}
+
+// A query that still reads from the broken segment keeps DuckDB from opening it
+// again. The data must not be given up because of that.
+func TestSegmentBreaksDuringQuery(t *testing.T) {
+	s := openTest(t, 1<<30)
+	write(t, s, logEvent(time.Now(), ""), logEvent(time.Now(), ""))
+	conn, err := s.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, query := range []string{"BEGIN", "SELECT * FROM logs"} {
+		if _, err := conn.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.replaceActive(t.Context(), errors.New("simulated")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, s, logEvent(time.Now(), ""))
+	if len(s.detached) != 1 {
+		t.Skip("this DuckDB version can open a segment that is being read")
+	}
+	if n := count(t, s, "SELECT count(*) FROM logs"); n != 1 {
+		t.Errorf("%d logs during the query, want 1", n)
+	}
+	if _, err := conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	s.detached[0].tried = time.Time{}
+	write(t, s, logEvent(time.Now(), ""))
+	if n := count(t, s, "SELECT count(*) FROM logs"); n != 4 || len(s.detached) != 0 {
+		t.Errorf("%d logs after the query, want 4 (%d segments are missing)", n, len(s.detached))
+	}
+	if s.segments[0].id != 1 || s.active().id != 2 {
+		t.Errorf("wrong order: %+v", s.segments)
+	}
+}
+
+func TestDamagedSegment(t *testing.T) {
+	s := openTest(t, 1<<30)
+	write(t, s, logEvent(time.Now(), ""))
+	g := s.active()
+	if err := s.addSegment(t.Context(), 2); err != nil {
+		t.Fatal(err)
+	}
+	s.segments = s.segments[1:]
+	if err := s.updateViews(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "DETACH "+g.catalog()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.segmentPath(g), []byte(strings.Repeat("x", 1<<16)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &detachedSegment{segment: g, broke: time.Now()}
+	s.detached = []*detachedSegment{d}
+	write(t, s, logEvent(time.Now(), ""))
+	if len(s.detached) != 1 {
+		t.Error("given up at once")
+	}
+	d.broke, d.tried = time.Now().Add(-reattachTimeout), time.Time{}
+	write(t, s, logEvent(time.Now(), ""))
+	damaged := s.segmentPath(g) + damagedExt
+	if _, err := os.Stat(damaged); err != nil || len(s.detached) != 0 {
+		t.Errorf("not set aside: %v", err)
+	}
+	if err := s.ApplyRetention(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(damaged); err != nil {
+		t.Errorf("deleted too early: %v", err)
+	}
+	if err := s.ApplyRetention(t.Context(), time.Now().Add(2*s.opts.Retention)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(damaged); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("not deleted after the retention period: %v", err)
+	}
+}
+
+// A connection must not go back to the pool inside of a transaction.
+func TestRollback(t *testing.T) {
+	s := openTest(t, 1<<30)
+	s.db.SetMaxOpenConns(1)
+	conn, err := s.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"BEGIN", "SELECT error('broken')"} {
+		_, err = conn.ExecContext(t.Context(), query)
+	}
+	if err == nil {
+		t.Fatal("the transaction did not fail")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := rollback(canceled, conn); err != nil {
+		t.Error(err)
+	}
+	_ = conn.Close()
+	write(t, s, logEvent(time.Now(), ""))
+
+	// Without a transaction, the connection is replaced.
+	if conn, err = s.db.Conn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// inTx relies on this text.
+	if err := rollback(t.Context(), conn); err == nil || !strings.Contains(err.Error(), "no transaction is active") {
+		t.Errorf("without a transaction: %v", err)
+	}
+	_ = conn.Close()
+	write(t, s, logEvent(time.Now(), ""))
+}
+
+func TestOldUsageIsMerged(t *testing.T) {
+	const maxRows = 128
+	s := openTest(t, maxRows*usagePerCap*maxUsageBytes)
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	add := func(day time.Time, services int) {
+		t.Helper()
+		usage := map[UsageKey]Usage{}
+		for i := range services {
+			usage[UsageKey{Day: day, Signal: event.Logs, Service: fmt.Sprint("service-", i), Level: "INFO"}] = Usage{ReceivedEvents: 1, ReceivedBytes: 10}
+		}
+		if err := s.AddUsage(t.Context(), usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for age := 10; age >= 0; age-- {
+		add(today.AddDate(0, 0, -age), 30)
+	}
+	if n := count(t, s, "SELECT count(*) FROM usage_daily"); n > maxRows {
+		t.Errorf("%d rows, want at most %d", n, maxRows)
+	}
+	if n := count(t, s, "SELECT sum(received_events) FROM usage_daily"); n != 11*30 {
+		t.Errorf("%d events, want %d", n, 11*30)
+	}
+	if n := count(t, s, "SELECT count(DISTINCT service_name) FROM usage_daily WHERE day = ?::DATE", today); n != 30 {
+		t.Errorf("%d services today, want 30", n)
+	}
+	if n := count(t, s, "SELECT count(*) FROM usage_daily WHERE day = ?::DATE", today.AddDate(0, 0, -10)); n != 1 {
+		t.Errorf("%d rows for the oldest day, want 1", n)
+	}
 }

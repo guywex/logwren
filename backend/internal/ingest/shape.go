@@ -20,15 +20,19 @@ func tooComplex() error {
 		fmt.Sprintf("body has more than %d values or %d levels of nesting, send smaller batches", maxValues, maxDepth)}
 }
 
-// checkShape refuses a body that would need far more memory than it should.
-func checkShape(contentType string, body []byte) error {
-	if contentType == typeProtobuf && countMessages(body, 0) <= maxValues {
-		return nil // the decoder limits the nesting
+// checkShape returns how many values a body has. It refuses a body that would
+// need far more memory than it should.
+func checkShape(contentType string, body []byte) (values int, err error) {
+	ok := true
+	if contentType == typeProtobuf {
+		values = countMessages(body, 0) // the decoder limits the nesting
+	} else {
+		values, ok = countJSONValues(body)
 	}
-	if contentType == typeJSON && checkJSONShape(body) {
-		return nil
+	if !ok || values > maxValues {
+		return 0, tooComplex()
 	}
-	return tooComplex()
+	return values, nil
 }
 
 // countMessages counts what can be a message or a string, at all levels. It
@@ -57,14 +61,17 @@ func countMessages(b []byte, depth int) int {
 		n++
 		if depth < maxDepth {
 			n += countMessages(value, depth+1)
+		} else {
+			n += len(value) / 2 // the most messages that fit
 		}
 	}
 	return n
 }
 
-// checkJSONShape does not validate the body, the decoder does that.
-func checkJSONShape(body []byte) bool {
-	values, depth := 0, 0
+// countJSONValues returns false if the nesting is too deep. It does not validate
+// the body, the decoder does that.
+func countJSONValues(body []byte) (values int, ok bool) {
+	depth := 0
 	inString := false
 	for i := 0; i < len(body); i++ {
 		switch c := body[i]; {
@@ -82,8 +89,8 @@ func checkJSONShape(body []byte) bool {
 			values++
 		}
 		if values > maxValues || depth > maxDepth {
-			return false
+			return values, false
 		}
 	}
-	return true
+	return values, true
 }

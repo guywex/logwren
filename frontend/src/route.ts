@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { LEVELS } from "./api";
 
 export const TABS = ["overview", "logs", "assistant"] as const;
 export type Tab = (typeof TABS)[number];
@@ -47,6 +48,11 @@ export function parseRoute(hash: string): Route {
   }
   route.tab = TABS.find((tab) => tab === path) ?? DEFAULTS.tab;
   if (!RANGES.some((r) => r.value === route.range)) route.range = DEFAULTS.range;
+  if (!LEVELS.some((level) => level === route.level)) route.level = DEFAULTS.level;
+  if (Number.isNaN(Date.parse(route.from)) || Number.isNaN(Date.parse(route.to))) {
+    route.from = DEFAULTS.from;
+    route.to = DEFAULTS.to;
+  }
   return route;
 }
 

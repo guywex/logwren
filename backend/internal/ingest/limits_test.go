@@ -37,6 +37,10 @@ func sendRaw(h http.Handler, path, contentType, encoding string, body []byte) *h
 // gigabytes to decode.
 func TestDecodedSizeIsLimited(t *testing.T) {
 	const n = maxBodyBytes - 1000
+	deep := field(5, bytes.Repeat([]byte{0x0a, 0}, n/2-1000))
+	for range 48 {
+		deep = field(5, field(1, deep))
+	}
 	resource := field(1, field(1, field(1, []byte("k")), field(2, field(1, bytes.Repeat([]byte("x"), 200<<10)))))
 	for name, tc := range map[string]struct {
 		path, contentType string
@@ -51,6 +55,7 @@ func TestDecodedSizeIsLimited(t *testing.T) {
 		"protobuf, cut off":     {"/v1/logs", typeProtobuf, field(1, field(2, bytes.Repeat([]byte{0x12, 0}, n/2), []byte{0x12}))},
 		"protobuf, attributes":  {"/v1/logs", typeProtobuf, field(1, field(2, field(2, bytes.Repeat([]byte{0x32, 0}, n/2))))},
 		"protobuf, span events": {"/v1/traces", typeProtobuf, field(1, field(2, field(2, bytes.Repeat([]byte{0x5a, 0}, n/2))))},
+		"protobuf, deep":        {"/v1/logs", typeProtobuf, field(1, field(2, field(2, field(5, deep))))},
 		"large resource":        {"/v1/logs", typeProtobuf, field(1, resource, field(2, bytes.Repeat([]byte{0x12, 0}, 10_000)))},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -74,6 +79,26 @@ func TestDecodedSizeIsLimited(t *testing.T) {
 				t.Errorf("%d KB took %d MB of memory", packed.Len()>>10, used)
 			}
 		})
+	}
+}
+
+// The records of a resource share its name, which must not be worked on in full
+// for each of them.
+func TestLongServiceName(t *testing.T) {
+	name := field(1, field(1, field(1, []byte("service.name")), field(2, field(1, bytes.Repeat([]byte("a\xff"), 1<<20)))))
+	records := bytes.Repeat(field(2, field(5, field(1, []byte("m")))), maxEvents)
+	sink := &discard{}
+	mux := http.NewServeMux()
+	NewHandler(sink, time.Hour).Register(mux)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	rec := sendRaw(mux, "/v1/logs", typeProtobuf, "", field(1, name, field(2, records)))
+	runtime.ReadMemStats(&after)
+	if rec.Code != http.StatusOK || sink.events != 0 || !strings.Contains(rec.Body.String(), "up to 256 bytes") {
+		t.Errorf("status %d, %d events: %.200s", rec.Code, sink.events, rec.Body)
+	}
+	if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 200 {
+		t.Errorf("took %d MB of memory", used)
 	}
 }
 
@@ -114,7 +139,7 @@ func TestBusy(t *testing.T) {
 	}
 	// Everything must have been released, also by requests that failed.
 	sendRaw(mux, "/v1/logs", typeJSON, "", []byte("{"))
-	if !h.receiving.TryAcquire(maxReceivingBytes) || !h.decoding.TryAcquire(maxDecoding) {
+	if !h.receiving.TryAcquire(maxReceivingBytes) || !h.decoding.TryAcquire(maxDecoding) || !h.values.TryAcquire(maxDecodingValues) {
 		t.Error("a request did not release what it took")
 	}
 }

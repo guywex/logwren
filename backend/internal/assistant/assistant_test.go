@@ -1,6 +1,8 @@
 package assistant
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -348,5 +350,32 @@ func TestInstructionsMatchTheDatabase(t *testing.T) {
 		GROUP BY minute`, 5)
 	if err != nil {
 		t.Errorf("the recommended functions do not work: %v", err)
+	}
+}
+
+func TestHugeResponse(t *testing.T) {
+	for _, encoding := range []string{"", "gzip"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var out io.Writer = w
+			w.Header().Set("Content-Type", "application/json")
+			if encoding != "" {
+				w.Header().Set("Content-Encoding", encoding)
+				zip := gzip.NewWriter(w)
+				defer zip.Close()
+				out = zip
+			}
+			for range 100 {
+				if _, err := out.Write(bytes.Repeat([]byte(" "), 1<<20)); err != nil {
+					return
+				}
+			}
+		}))
+		defer server.Close()
+		for _, provider := range []Provider{NewOpenAI("key", "", server.URL), NewAnthropic("key", "", option.WithBaseURL(server.URL), option.WithMaxRetries(0))} {
+			_, err := New(&fakeDB{}, provider, 1).Ask(t.Context(), "?", func(Query) {})
+			if err == nil || !strings.Contains(err.Error(), "larger than 4 MB") {
+				t.Errorf("%s %s: %v", provider.Name(), encoding, err)
+			}
+		}
 	}
 }

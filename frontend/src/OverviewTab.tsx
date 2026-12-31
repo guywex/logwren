@@ -47,7 +47,7 @@ export function OverviewTab({ route, services }: { route: Route; services: strin
                   onClick={() =>
                     navigate({
                       tab: "assistant",
-                      question: `Why did requests${route.service ? ` to ${route.service}` : ""} fail in the last ${rangeLabel}?`,
+                      question: `Why did requests${route.service ? ` to the service ${JSON.stringify(route.service.slice(0, 64))}` : ""} fail in the last ${rangeLabel}?`,
                     })
                   }
                 >
@@ -144,7 +144,7 @@ function ServiceTable({ data, selected }: { data: Overview; selected: string }) 
               <td>
                 <button
                   type="button"
-                  className="text-left underline decoration-axis underline-offset-2 hover:decoration-ink"
+                  className="min-w-32 text-left break-all underline decoration-axis underline-offset-2 hover:decoration-ink"
                   onClick={() => navigate({ service: s.service_name === selected ? "" : s.service_name })}
                 >
                   {s.service_name}

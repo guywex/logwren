@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { readLines, url, type LogRow } from "./api";
+import { isSimpleMarkdown } from "./AssistantTab";
 import { formatBytes, formatCount, formatInterval, formatLogTime, formatMs, formatPercent, formatUSD } from "./format";
 import { withKeys } from "./LogsTab";
 import { formatRoute, parseRoute } from "./route";
 import { niceTicks, timeTicks } from "./scale";
+
+it("does not parse Markdown that is nested too deeply", () => {
+  const answer = "**The api-gateway failed.**\n\n- 1,501 errors in `orders`\n  - at 14:05\n1. Roll back *v2*.\n\n---\n";
+  expect(isSimpleMarkdown(answer.repeat(10))).toBe(true);
+  for (const text of [">".repeat(2000), "> ".repeat(2000), "- ".repeat(2000), "1. ".repeat(900), "*".repeat(5000), "*a ".repeat(2000), "[".repeat(3000), "a".repeat(9000)]) {
+    expect(isSimpleMarkdown(`x\n\n${text}x`)).toBe(false);
+  }
+});
 
 describe("format", () => {
   it("shortens large counts only", () => {
@@ -18,6 +27,7 @@ describe("format", () => {
   });
   it("picks units", () => {
     expect([null, 0.25, 219.6, 5130].map(formatMs)).toEqual(["–", "0.25 ms", "220 ms", "5.13 s"]);
+    expect([300_000, 9_000_000].map(formatMs)).toEqual(["5 min", "2.5 h"]);
     expect([0, 1536, 15 * 2 ** 20, 2 ** 30].map(formatBytes)).toEqual(["0 B", "1.5 KB", "15 MB", "1.0 GB"]);
     expect(formatUSD(0.6716, 4)).toBe("$0.6716");
   });

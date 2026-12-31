@@ -26,6 +26,10 @@ func TestNormalizeRejects(t *testing.T) {
 		"no message":        {log, func(e *Event) { e.Message = "" }, "message"},
 		"negative duration": {log, func(e *Event) { e.DurationMS = ms(-1) }, "duration_ms"},
 		"infinite duration": {log, func(e *Event) { e.DurationMS = ms(math.Inf(1)) }, "duration_ms"},
+		"absurd duration":   {log, func(e *Event) { e.DurationMS = ms(math.MaxFloat64) }, "one year"},
+		"NaN duration":      {log, func(e *Event) { e.DurationMS = ms(math.NaN()) }, "duration_ms"},
+		"long service":      {log, func(e *Event) { e.Service = strings.Repeat("x", 257) }, "256 bytes"},
+		"longer when clean": {log, func(e *Event) { e.Service = strings.Repeat("\xff", 100) }, "256 bytes"},
 		"far future":        {log, func(e *Event) { e.Timestamp = now.Add(time.Hour) }, "future"},
 		"expired":           {log, func(e *Event) { e.Timestamp = now.Add(-25 * time.Hour) }, "retention"},
 		"span without ID":   {span, func(e *Event) { e.TraceID = "" }, "trace_id"},
@@ -55,6 +59,19 @@ func TestNormalizeFillsDefaults(t *testing.T) {
 	if e.Service != "api" || e.Message != "bad \uFFFD" || e.TraceID != "abc" ||
 		e.Kind != KindServer || e.Level != LevelInfo || !e.Timestamp.Equal(now) {
 		t.Errorf("got %+v", e)
+	}
+}
+
+func TestNamesThatLookTheSame(t *testing.T) {
+	for _, name := range []string{"check\u200bout", "\u202etuokcehc", "check\x00out", "\u200b", "a\nb"} {
+		e := Event{Signal: Logs, Service: name, Message: "m"}
+		if err := e.Normalize(now, time.Hour); err != nil || !strings.Contains(e.Service, "\uFFFD") {
+			t.Errorf("%q became %q, %v", name, e.Service, err)
+		}
+	}
+	e := Event{Signal: Logs, Service: "购物车 größe-🛒", Message: "m"}
+	if err := e.Normalize(now, time.Hour); err != nil || e.Service != "购物车 größe-🛒" {
+		t.Errorf("got %q, %v", e.Service, err)
 	}
 }
 

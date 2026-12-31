@@ -193,9 +193,14 @@ func encodeResource(resource pcommon.Map) json.RawMessage {
 }
 
 // otlpMetadata puts record attributes at the top level and resource attributes
-// under "resource", so that the two cannot overwrite each other.
+// under "resource", so that the two cannot overwrite each other. A record
+// attribute with that name is renamed.
 func otlpMetadata(resource json.RawMessage, attrs pcommon.Map) ([]byte, error) {
 	out := attrs.AsRaw()
+	if own, ok := out["resource"]; ok {
+		out["record.resource"] = own
+		delete(out, "resource")
+	}
 	if resource != nil {
 		out["resource"] = resource
 	}

@@ -31,7 +31,8 @@ Optional columns are NULL when unknown. trace_id joins logs and spans.
 # Queries
 
 - One SELECT per call. Anything else is refused.
-- Only common aggregate, window, text, time and JSON functions are allowed. Text cannot be joined or replaced: return separate columns, and group similar messages with left() or regexp_extract().
+- Only common aggregate, window, text, time and JSON functions are allowed. Text cannot be joined or replaced: return separate columns, and group similar messages with left() or regexp_extract(). No lists, string_agg, generate_series, PIVOT or recursive queries.
+- Texts are long, so a query can apply functions to message, name and metadata only a few times. Shorten the text first, as in left(message, 200), and read few metadata keys at once. Cells are cut at 500 characters.
 - Always filter on timestamp: without that, a query reads everything and can time out.
 - At most %d queries, and %d rows per result. Aggregate instead of listing rows, and combine questions where you can.
 - Read metadata with (metadata->>'http.status_code'), in parentheses. Keys can contain dots. Nested objects: (metadata->'resource'->>'service.version').

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -29,8 +30,17 @@ import (
 	"logwren/internal/web"
 )
 
-// maxConnections bounds the memory that clients can use without logging in.
-const maxConnections = 4096
+const (
+	// maxConnections bounds the memory that clients can use without logging in.
+	maxConnections = 4096
+
+	// A client that sends a body very slowly occupies a connection. Handlers can
+	// allow more time after they have checked who it is.
+	bodyTimeout = 5 * time.Second
+
+	// Above this, Go collects garbage more often. DuckDB has a limit of its own.
+	goMemoryLimit = 1 << 30
+)
 
 func main() {
 	cfg, err := config.FromEnv()
@@ -55,6 +65,12 @@ func command(cfg config.Config, args []string) error {
 		return healthcheck(cfg.Addr)
 	case "credentials":
 		return printCredentials(cfg)
+	case "credentials reset":
+		if err := auth.Reset(cfg.DataDir); err != nil {
+			return err
+		}
+		fmt.Println("Created a new password and ingest key. Restart the server to use them.")
+		return printCredentials(cfg)
 	case "user list":
 		return listUsers(cfg.DataDir)
 	case "user add":
@@ -67,13 +83,20 @@ func command(cfg config.Config, args []string) error {
 	case "user remove":
 		return auth.RemoveUser(cfg.DataDir, name)
 	default:
-		return errors.New("usage: logwren [healthcheck | credentials | user list | user add NAME | user remove NAME]")
+		return errors.New("usage: logwren [healthcheck | credentials | credentials reset | user list | user add NAME | user remove NAME]")
 	}
 }
 
 func run(cfg config.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(goMemoryLimit)
+	}
+	if warning := checkMemory(cfg.MemoryLimitMB); warning != "" {
+		slog.Warn(warning)
+	}
 
 	creds, created, err := auth.LoadOrCreate(cfg.DataDir, cfg.Credentials)
 	if err != nil {
@@ -83,7 +106,7 @@ func run(cfg config.Config) error {
 		slog.Info("created a password and an ingest key, run \"logwren credentials\" to see them")
 	}
 
-	guard, err := auth.New(creds, cfg.DataDir, cfg.TrustProxy)
+	guard, err := auth.New(creds, cfg.DataDir, fromProxy(cfg))
 	if err != nil {
 		return err
 	}
@@ -98,9 +121,18 @@ func run(cfg config.Config) error {
 		return err
 	}
 
-	listener, err := net.Listen("tcp", cfg.Addr)
-	if err != nil {
-		return errors.Join(err, db.Close())
+	var listeners []net.Listener
+	for _, addr := range []string{cfg.Addr, cfg.ProxyAddr} {
+		if addr == "" {
+			continue
+		}
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return errors.Join(err, db.Close())
+		}
+		// Each has its own limit, so that too many clients of the proxy do not
+		// lock out those who connect directly.
+		listeners = append(listeners, netutil.LimitListener(listener, maxConnections))
 	}
 
 	pipe := pipeline.New(db, pipeline.Options{
@@ -109,7 +141,6 @@ func run(cfg config.Config) error {
 		MaxChunkBytes:   cfg.MaxStorageBytes / 64,
 	})
 	server := &http.Server{
-		Addr:              cfg.Addr,
 		Handler:           routes(cfg, guard, db, pipe),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -125,8 +156,10 @@ func run(cfg config.Config) error {
 	writerDone := make(chan error, 1)
 	go func() { writerDone <- pipe.Run(writerCtx) }()
 
-	serverDone := make(chan error, 1)
-	go func() { serverDone <- server.Serve(netutil.LimitListener(listener, maxConnections)) }()
+	serverDone := make(chan error, len(listeners))
+	for _, listener := range listeners {
+		go func() { serverDone <- server.Serve(listener) }()
+	}
 	slog.Info("logwren listening", "addr", cfg.Addr, "data_dir", cfg.DataDir,
 		"max_storage_mb", cfg.MaxStorageBytes>>20, "retention", cfg.Retention.String(),
 		"debug_sample_rate", cfg.DebugSampleRate)
@@ -166,12 +199,47 @@ func routes(cfg config.Config, guard *auth.Auth, db *store.Store, pipe *pipeline
 	mux.Handle("/v1/", guard.RequireUser(readRoutes))
 	mux.Handle("POST /v1/logs", guard.RequireIngestKey(writeRoutes))
 	mux.Handle("POST /v1/traces", guard.RequireIngestKey(writeRoutes))
+	// Many SDKs send metrics unless they are told not to. Status 501 makes them
+	// say why in their log.
+	mux.Handle("POST /v1/metrics", guard.RequireIngestKey(http.HandlerFunc(noMetrics)))
 	guard.Register(mux)
 	mux.HandleFunc("GET /healthz", dashboard.Health)
 	mux.Handle("/", web.Handler())
 
 	// Refuse requests that other websites make through a visitor's browser.
-	return web.SecurityHeaders(http.NewCrossOriginProtection().Handler(mux))
+	return web.SecurityHeaders(limitBodyTime(http.NewCrossOriginProtection().Handler(mux)))
+}
+
+// fromProxy returns a function that says whether a request comes from a reverse
+// proxy, whose headers can be trusted.
+func fromProxy(cfg config.Config) func(*http.Request) bool {
+	_, proxyPort, _ := net.SplitHostPort(cfg.ProxyAddr) // listening fails if it is invalid
+	return func(r *http.Request) bool {
+		if cfg.TrustProxy {
+			return true
+		}
+		local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if !ok || proxyPort == "" {
+			return false
+		}
+		_, port, err := net.SplitHostPort(local.String())
+		return err == nil && port == proxyPort
+	}
+}
+
+func noMetrics(w http.ResponseWriter, _ *http.Request) {
+	http.Error(w, "metrics are not supported, set OTEL_METRICS_EXPORTER=none", http.StatusNotImplemented)
+}
+
+func limitBodyTime(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTimeout)); err != nil {
+				slog.Debug("set read deadline", "error", err)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // newAssistant returns nil if no provider is configured.

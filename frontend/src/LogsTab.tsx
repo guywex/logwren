@@ -12,7 +12,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LEVELS, url, usePoll, type Level, type LogRow, type Logs } from "./api";
 import { ErrorNote } from "./App";
 import { RangeFilter, ServiceFilter } from "./Filters";
@@ -21,6 +21,8 @@ import { navigate, type Route } from "./route";
 
 const PAGE = 100;
 const MAX_ROWS = 1000;
+/** More than fits into a row. Drawing all of a long message is slow. */
+const MAX_PREVIEW = 500;
 
 const LEVEL_ICONS: Record<Level, { icon: LucideIcon; color: string }> = {
   ERROR: { icon: CircleX, color: "text-critical" },
@@ -76,8 +78,7 @@ export function LogsTab({ route, services }: { route: Route; services: string[] 
             <option key={name}>{name}</option>
           ))}
         </select>
-        {/* The key resets the text when the search changes by a link. */}
-        <SearchBox key={search} value={search} />
+        <SearchBox value={search} />
         <button
           type="button"
           className="button"
@@ -150,11 +151,20 @@ export function withKeys(rows: LogRow[]): { key: string; row: LogRow }[] {
 
 function SearchBox({ value }: { value: string }) {
   const [text, setText] = useState(value);
+  const sent = useRef(value);
   useEffect(() => {
-    if (text === value) return;
-    const timer = setTimeout(() => navigate({ search: text }, true), 300);
+    if (value === sent.current) return; // this box caused the change
+    sent.current = value; // a link did
+    setText(value);
+  }, [value]);
+  useEffect(() => {
+    if (text === sent.current) return;
+    const timer = setTimeout(() => {
+      sent.current = text;
+      navigate({ search: text }, true);
+    }, 300);
     return () => clearTimeout(timer);
-  }, [text, value]);
+  }, [text]);
   return (
     <label className="relative min-w-48 flex-1">
       <Search className="absolute top-2.5 left-2.5 size-4 text-muted" aria-hidden />
@@ -200,7 +210,7 @@ function LogItem({ row, open, onToggle }: { row: LogRow; open: boolean; onToggle
           {row.level}
         </span>
         <span className="truncate text-muted">{row.service_name}</span>
-        <span className="col-span-full truncate font-mono text-[13px] max-md:pl-7 md:col-span-1">{row.message}</span>
+        <span className="col-span-full truncate font-mono text-[13px] max-md:pl-7 md:col-span-1">{row.message.slice(0, MAX_PREVIEW)}</span>
       </button>
       {open && <LogDetails row={row} />}
     </li>
@@ -231,7 +241,7 @@ function LogDetails({ row }: { row: LogRow }) {
   ];
   return (
     <div className="flex flex-col gap-3 border-t border-line bg-page px-4 py-3 md:pl-10">
-      <p className="font-mono text-[13px] break-words whitespace-pre-wrap">{row.message}</p>
+      <p className="max-h-96 overflow-auto font-mono text-[13px] break-words whitespace-pre-wrap">{row.message}</p>
       <dl className="flex flex-wrap gap-x-6 gap-y-1">
         {fields.map(
           ([name, value]) =>

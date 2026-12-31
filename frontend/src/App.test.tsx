@@ -66,6 +66,40 @@ it("sends the filters to the server", async () => {
   await waitFor(() => expect(lastLogsRequest()).toBe("/v1/logs?range=1h&service=orders&level=ERROR&q=50%25+off&limit=100"));
 });
 
+it("keeps the focus in the search box, and follows links", async () => {
+  window.location.hash = "#/logs";
+  render(<App />);
+  const box = await screen.findByLabelText<HTMLInputElement>("Search messages and metadata");
+  await userEvent.type(box, "ab");
+  await waitFor(() => expect(lastLogsRequest()).toContain("q=ab"));
+  await userEvent.keyboard("cd"); // goes to what has the focus
+  await waitFor(() => expect(lastLogsRequest()).toContain("q=abcd"));
+  window.location.hash = "#/logs?search=linked";
+  await waitFor(() => expect(box.value).toBe("linked"));
+});
+
+it("does not show old data under a new filter that fails", async () => {
+  window.location.hash = "#/logs";
+  render(<App />);
+  await screen.findByRole("button", { name: /boom/ });
+  answers["/v1/logs"] = () => json({ error: "overloaded" }, 503);
+  await userEvent.selectOptions(screen.getByLabelText("Level"), "WARN");
+  expect(await screen.findByText(/overloaded/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /boom/ })).toBeNull();
+});
+
+it("works with a broken link and without storage", async () => {
+  vi.stubGlobal("localStorage", {
+    getItem: () => {
+      throw new Error("blocked");
+    },
+  });
+  window.location.hash = "#/logs?from=x&to=y&level=nope";
+  render(<App />);
+  await screen.findByRole("button", { name: /boom/ });
+  expect(lastLogsRequest()).toBe("/v1/logs?range=1h&limit=100");
+});
+
 it("explains how to set up the assistant", async () => {
   window.location.hash = "#/assistant";
   render(<App />);
