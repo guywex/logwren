@@ -1,0 +1,95 @@
+name: logwren
+
+x-defaults: &defaults
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+  restart: unless-stopped
+  logging: # the containers' own logs must not fill the disk either
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  logwren:
+    <<: *defaults
+    build: .
+    image: logwren:local
+    ports:
+      # Only this computer can connect. The password must not cross a network
+      # without HTTPS, see README.md.
+      - "127.0.0.1:${LOGWREN_PORT:-8080}:8080"
+    environment:
+      LOGWREN_MAX_STORAGE_MB: ${LOGWREN_MAX_STORAGE_MB:-1024}
+      LOGWREN_RETENTION_DAYS: ${LOGWREN_RETENTION_DAYS:-7}
+      LOGWREN_DEBUG_SAMPLE_RATE: ${LOGWREN_DEBUG_SAMPLE_RATE:-0.1}
+      LOGWREN_MEMORY_LIMIT_MB: ${LOGWREN_MEMORY_LIMIT_MB:-512}
+      # The server creates both on its first start if they are not set.
+      LOGWREN_PASSWORD: ${LOGWREN_PASSWORD:-}
+      LOGWREN_INGEST_KEY: ${LOGWREN_INGEST_KEY:-}
+      # Behind the https service, clients are known from a header that it sets.
+      LOGWREN_TRUST_PROXY: ${LOGWREN_TRUST_PROXY:-${LOGWREN_DOMAIN:+true}}
+      # The assistant is off unless there is a key or a base URL.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      LOGWREN_AI_PROVIDER: ${LOGWREN_AI_PROVIDER:-}
+      LOGWREN_AI_MODEL: ${LOGWREN_AI_MODEL:-}
+    extra_hosts:
+      # Lets the assistant reach a model server on this computer on Linux too.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "/logwren", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    stop_grace_period: 20s # time to write what is still in memory
+    # A last resort: the server restarts instead of slowing down the computer.
+    mem_limit: ${LOGWREN_CONTAINER_MEMORY:-2g}
+
+  # Fake traffic from a simulated online shop: docker compose --profile demo up
+  mockgen:
+    <<: *defaults
+    profiles: [demo]
+    image: logwren:local
+    pull_policy: never
+    entrypoint: ["/mockgen", "-target=http://logwren:8080", "-rps=${MOCK_RPS:-10}"]
+    environment:
+      LOGWREN_PASSWORD: ${LOGWREN_PASSWORD:-}
+      LOGWREN_INGEST_KEY: ${LOGWREN_INGEST_KEY:-}
+    volumes:
+      - data:/data:ro # to read the credentials that the server created
+    depends_on:
+      logwren:
+        condition: service_healthy
+
+  # HTTPS with an automatic certificate: docker compose --profile https up
+  https:
+    <<: *defaults
+    profiles: [https]
+    image: caddy:2-alpine
+    command:
+      - caddy
+      - reverse-proxy
+      - --from=${LOGWREN_DOMAIN:-localhost}
+      - --to=logwren:8080
+      - "--header-down=Strict-Transport-Security: max-age=31536000"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy:/data # certificates
+    tmpfs: [/config]
+    cap_add: [NET_BIND_SERVICE]
+    depends_on:
+      logwren:
+        condition: service_healthy
+
+volumes:
+  data:
+  caddy:
